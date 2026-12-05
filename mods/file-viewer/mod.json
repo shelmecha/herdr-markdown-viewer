@@ -1,0 +1,21 @@
+{
+  "place": "none",
+  "link_handlers": [
+    {
+      "kind": "file",
+      "pattern": "(?i)\\.(md|markdown|mdx)(?:$|[:#?(])"
+    },
+    {
+      "kind": "url",
+      "pattern": "(?i)^(?:vscode|cursor)://file/.*\\.(md|markdown|mdx)(?:$|[:#?(])"
+    }
+  ],
+  "palette": [
+    {
+      "title": "Toggle File / Markdown Viewer",
+      "command": "layout.toggle",
+      "args": { "id": "viewer" },
+      "words": "markdown preview file viewer side panel"
+    }
+  ]
+}

@@ -1,0 +1,2207 @@
+// Side-by-side Markdown & code viewer with icon-driven Preview, Visual (Live Preview), and Source modes.
+import { View, div, svg, image } from "gpui-kit";
+import { v_flex, h_flex, Editor, EditorState, Input, InputState, TextView, ScrollHandle } from "gpui-base";
+import { appHome, spaces, panes, focused, checking, readTextFile, writeTextFile, watchFolder, theme, settings, window, props, layout, shared, setShared, run, nextCommand } from "herdr";
+import {
+  MD_RE,
+  TASK_LINE_RE,
+  INLINE,
+  LINE,
+  joinPath,
+  normSlash,
+  normKey,
+  parentDir,
+  toLF,
+  detectEol,
+  restoreEol,
+  resolveLinkTarget,
+  resolveWikilinkTargets,
+  isWatchedByFilesTree,
+  parseMarkdownBlocks,
+  serializeBlocks,
+  toggleTaskLineInBlock,
+  listFenceFlags,
+  applyFormatToState,
+  headingSlug,
+  parseCalloutBlock,
+  parseFrontmatterProperties,
+  extractDisplayMath,
+  formatMathUnicode,
+  extractFootnoteDefinitions,
+  footnoteAnchor,
+  stripExtendedComments,
+  transformExtendedMarkdown,
+  extractOutlineTree,
+  filterOutlineTree,
+  collectParentIds,
+} from "./markdown.js";
+import * as fs from "fs/promises";
+import { extractMermaidSource, extractLinkDefinitions, deriveMermaidPalette, mermaidCacheKey, scaleSvgForDisplay, compileMermaidSvg } from "./mermaid.js";
+
+const MERMAID_CACHE_MAX = 64;
+const mermaidCompileCache = new Map();
+const mermaidMemCache = new Map();
+let cacheDirReady = false;
+
+const BUS_SYM = Symbol.for("herdr.fileViewer.bus.v2");
+const LANG = {
+  ts: "js", tsx: "js", mts: "js", cts: "js", jsx: "js", mjs: "js", cjs: "js",
+  toml: "yaml", jsonc: "json", jsonl: "json", svelte: "html", vue: "html",
+  md: "markdown", markdown: "markdown", mdx: "markdown",
+  ps1: "sh", psm1: "sh", bash: "sh", zsh: "sh",
+};
+
+// All-icon Lucide Markdown formatting toolbar: [kind, tooltip, svgName, iconSize].
+const TOOLS = [
+  ["bold", "Bold", "bold", 14],
+  ["italic", "Italic", "italic", 14],
+  ["underline", "Underline", "underline", 14],
+  ["strike", "Strikethrough", "strikethrough", 14],
+  null,
+  ["h1", "Heading 1", "heading-1", 15],
+  ["h2", "Heading 2", "heading-2", 15],
+  ["h3", "Heading 3", "heading-3", 15],
+  null,
+  ["bullet", "Bullet list", "list", 14],
+  ["number", "Numbered list", "list-ordered", 14],
+  ["task", "Checklist", "list-checks", 14],
+  ["quote", "Blockquote", "quote", 14],
+  null,
+  ["code", "Inline code", "code", 14],
+  ["link", "Link", "link", 14],
+  ["rule", "Horizontal divider", "minus", 14],
+];
+
+function getBus() {
+  const bus = globalThis[BUS_SYM] ??= {
+    bySpace: {},
+    hydrated: false,
+    viewerShown: null,
+    cache: new Map(),
+    wakeViewer: null,
+    wakeFiles: null,
+    onDiskChange: null,
+  };
+  bus.watchGen ??= 0;
+  bus.watchEpoch ??= 0;
+  bus.watchedRoot ??= null;
+  bus.freshAt ??= new Map();
+  bus.cacheEpoch ??= new Map();
+  bus.navToken ??= 0;
+  bus.navTokenBySpace ??= {};
+  bus.lastSeq ??= 0;
+  bus.loadedBySpace ??= {};
+  return bus;
+}
+
+// Strictly increasing across link.js, Files and the viewer, even within one millisecond.
+function nextBusSeq(bus) {
+  const now = Date.now();
+  bus.lastSeq = now > bus.lastSeq ? now : bus.lastSeq + 1;
+  return bus.lastSeq;
+}
+
+function cacheDrop(bus, k) {
+  bus.cache.delete(k);
+  bus.freshAt?.delete(k);
+  bus.cacheEpoch?.delete(k);
+}
+
+const activeSpace = () => spaces().find((s) => s.active);
+
+// Bounded cache: evicting the oldest text also evicts its freshAt / cacheEpoch metadata.
+function cachePut(bus, k, text, epoch = bus.watchEpoch, fresh = false) {
+  if (typeof text !== "string" || text.length > 512000 || text.includes("\0")) return;
+  if (bus.cache.has(k)) bus.cache.delete(k);
+  bus.cache.set(k, text);
+  bus.cacheEpoch.set(k, epoch);
+  if (fresh) bus.freshAt.set(k, Date.now());
+  while (bus.cache.size > 28) {
+    const oldest = bus.cache.keys().next().value;
+    if (oldest === undefined) break;
+    cacheDrop(bus, oldest);
+  }
+}
+
+function findNode(node, id) {
+  if (node?.id === id) return node;
+  for (const child of node?.children ?? []) {
+    const found = findNode(child, id);
+    if (found) return found;
+  }
+  return null;
+}
+
+const KIND_LABELS = {
+  heading: "Heading",
+  paragraph: "Paragraph",
+  list: "List",
+  code: "Code block",
+  table: "Table",
+  quote: "Quote",
+  frontmatter: "Properties",
+  math: "Math",
+  footnote: "Footnote",
+  hr: "Divider",
+};
+
+const CALLOUT_COLORS = {
+  note: "accent", abstract: "ansi6", info: "ansi4", todo: "ansi4", tip: "ansi6",
+  success: "ansi2", question: "ansi3", warning: "ansi3", danger: "ansi1", example: "ansi5", quote: "muted",
+};
+const TASK_STATES = {
+  "-": ["–", "Cancelled", "muted"],
+  "/": ["◐", "In progress", "accent"],
+  ">": ["›", "Deferred", "muted"],
+  "!": ["!", "Important", "ansi3"],
+  "?": ["?", "Question", "ansi6"],
+};
+
+export default class FileViewer extends View {
+  init(_props, cx) {
+    this.alive = true;
+    this.loadedKey = null;
+    this.loadedEntry = null;
+    this.pendingSwitch = null;
+    this.confirmClose = false;
+    this.loading = false;
+    this.fileError = null;
+    this.diskText = null;
+    this.eol = "\n";
+    this.workingText = "";
+    this.parsedDoc = { leading: "", blocks: [] };
+    this.sourceEditor = null;
+    this.blockEditor = null;
+    this.activeBlock = null;
+    this.canEdit = false;
+    this.dirty = false;
+    this.note = null;
+    this.viewMode = "preview"; // "preview" | "edit"
+    this.editStyle = "visual"; // "visual" | "source"
+    this.softWrap = true;
+    this.lastSpaceId = undefined;
+    this.consumedLinkIdsBySpace = {};
+    this.docSeq = 0;
+    this.viewerWidth = null;
+    this.mermaidSourceOpen = new Set();
+    this.mermaidZoomActual = new Set();
+    this.calloutFoldState = new Map();
+    this.propertiesFoldState = new Set();
+    this.mathSourceOpen = new Set();
+    this.outlineOpen = false;
+    this.outlineSearchOpen = false;
+    this.outlineQuery = "";
+    this.outlineCollapsed = new Set();
+    this.activeOutlineId = null;
+    this.outlineSearchState = null;
+    this.outlineWidth = 232;
+    this.outlineDrag = null;
+    this.wikiLinkGeneration = 0;
+    this.spaceBuffers = new Map();
+    this.activeSpaceId = null;
+    this.loadedSpaceId = null;
+    this.loadSeq = 0;
+    this.loadedSeqStamp = 0;
+    this.fileWatch = null;
+    this.fileWatchToken = null;
+    this.sourceReadonly = null;
+    this.saving = false;
+    this.refreshToken = 0;
+    this.anchorBlock = null;
+    this.visualScroll = null;
+    this.previewScroll = null;
+    try {
+      this.visualScroll = ScrollHandle.new();
+      this.previewScroll = ScrollHandle.new();
+    } catch {}
+
+    if (checking()) return;
+    try {
+      const savedStyle = localStorage.getItem("editStyle");
+      if (savedStyle === "visual" || savedStyle === "source") this.editStyle = savedStyle;
+      this.outlineOpen = localStorage.getItem("outlineOpen") === "1";
+      const savedOutlineW = Number(localStorage.getItem("outlineWidth") ?? "0");
+      if (Number.isFinite(savedOutlineW) && savedOutlineW >= 160 && savedOutlineW <= 480) this.outlineWidth = Math.round(savedOutlineW);
+      const savedIds = JSON.parse(localStorage.getItem("consumedLinkIdsBySpace") ?? "{}");
+      if (savedIds && typeof savedIds === "object" && !Array.isArray(savedIds)) {
+        const cleanIds = {};
+        for (const [sid, id] of Object.entries(savedIds)) {
+          if (typeof id === "string" && id) cleanIds[sid] = id;
+        }
+        this.consumedLinkIdsBySpace = cleanIds;
+      }
+      // Migrate pre-linkId numeric consumedLinkSeq from earlier builds if matching current legacy openLink.
+      const savedLegacySeq = Number(localStorage.getItem("consumedLinkSeq") ?? "0");
+      const curLegacy = shared("fileViewer.openLink");
+      if (curLegacy && typeof curLegacy === "object" && curLegacy.spaceId) {
+        const legSid = String(curLegacy.spaceId);
+        const legSeq = Number(curLegacy.seq) || 0;
+        if (!this.consumedLinkIdsBySpace[legSid] && savedLegacySeq > 0 && legSeq > 0 && legSeq <= savedLegacySeq) {
+          this.consumedLinkIdsBySpace[legSid] = this.reqLinkId(curLegacy);
+        }
+      }
+    } catch {}
+
+    const bus = getBus();
+    if (!bus.hydrated) {
+      bus.hydrated = true;
+      try {
+        const stored = JSON.parse(localStorage.getItem("bySpace") ?? "{}");
+        if (stored && typeof stored === "object" && !Array.isArray(stored)) {
+          const resetSeqStored = {};
+          for (const [sid, val] of Object.entries(stored)) {
+            if (val && typeof val === "object") resetSeqStored[sid] = { ...val, seq: 0 };
+          }
+          bus.bySpace = { ...resetSeqStored, ...bus.bySpace };
+        }
+      } catch {}
+    }
+    if (bus.viewerShown === null) {
+      bus.viewerShown = !findNode(layout(), "viewer")?.hidden;
+    }
+
+    this.startWakeLoop(cx);
+    this.startDiskWatchBridge(cx);
+    this.listenCommands(cx);
+    cx.timer.every(800, () => this.syncSpaceVisibility());
+  }
+
+  close() {
+    this.alive = false;
+    const bus = getBus();
+    if (bus.wakeViewer === this.wakeFn) bus.wakeViewer = null;
+    if (bus.onDiskChange === this.diskFn) bus.onDiskChange = null;
+    this.fileWatchToken = null;
+    try { this.fileWatch?.cancel(); } catch {}
+    this.fileWatch = null;
+    this.wakeResolve?.();
+    this.diskResolve?.(null);
+    this.releaseEditors();
+    try { this.visualScroll?.release(); } catch {}
+    try { this.previewScroll?.release(); } catch {}
+    try { this.outlineSearchState?.release(); } catch {}
+    this.visualScroll = null;
+    this.previewScroll = null;
+    this.outlineSearchState = null;
+  }
+
+  releaseEditors() {
+    this.sourceEditor?.release();
+    this.sourceEditor = null;
+    this.blockEditor?.release();
+    this.blockEditor = null;
+    this.activeBlock = null;
+  }
+
+  isSpaceDirty(spaceId) {
+    if (!spaceId) return false;
+    if (this.loadedSpaceId === spaceId && this.dirty && this.loadedEntry) return true;
+    const snap = this.spaceBuffers.get(spaceId);
+    return Boolean(snap?.dirty && snap?.loadedEntry);
+  }
+
+  reqLinkId(rawReq) {
+    if (!rawReq || typeof rawReq !== "object") return "";
+    if (typeof rawReq.linkId === "string" && rawReq.linkId) return rawReq.linkId;
+    const seq = Number(rawReq.seq) || 0;
+    return seq > 0 ? `seq:${seq}` : "";
+  }
+
+  persistConsumedLinkSeq() {
+    if (checking()) return;
+    try {
+      localStorage.setItem("consumedLinkIdsBySpace", JSON.stringify(this.consumedLinkIdsBySpace));
+    } catch {}
+  }
+
+  markSpaceLinkConsumed(spaceId, idOrReq) {
+    const id = typeof idOrReq === "string" ? idOrReq : this.reqLinkId(idOrReq);
+    if (!spaceId || !id) return;
+    if (this.consumedLinkIdsBySpace[spaceId] !== id) {
+      this.consumedLinkIdsBySpace[spaceId] = id;
+      this.persistConsumedLinkSeq();
+    }
+  }
+
+  persistBySpace() {
+    if (checking()) return false;
+    const bus = getBus();
+    const out = { ...bus.bySpace };
+    // Keep a Space's dirty file in localStorage until the user confirms Discard or Save & Open.
+    if (this.loadedSpaceId && this.dirty && this.loadedEntry) {
+      out[this.loadedSpaceId] = this.loadedEntry;
+    }
+    for (const [sid, snap] of this.spaceBuffers.entries()) {
+      if (snap?.dirty && snap?.loadedEntry) out[sid] = snap.loadedEntry;
+    }
+    try {
+      localStorage.setItem("bySpace", JSON.stringify(out));
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  startWakeLoop(cx) {
+    const bus = getBus();
+    this.wakeFn = () => this.wakeResolve?.();
+    bus.wakeViewer = this.wakeFn;
+    cx.spawn(async (cx) => {
+      while (this.alive) {
+        await new Promise((r) => { this.wakeResolve = r; });
+        this.wakeResolve = null;
+        if (!this.alive) break;
+        this.persistBySpace();
+        cx.notify();
+      }
+    });
+  }
+
+  startDiskWatchBridge(cx) {
+    const bus = getBus();
+    let pendingPaths = null;
+    this.diskFn = (paths) => {
+      pendingPaths = paths;
+      this.diskResolve?.(paths);
+    };
+    bus.onDiskChange = this.diskFn;
+    cx.spawn(async (cx) => {
+      while (this.alive) {
+        const paths = pendingPaths ?? await new Promise((r) => { this.diskResolve = r; });
+        pendingPaths = null;
+        this.diskResolve = null;
+        if (!this.alive || !paths) continue;
+        if (!this.loadedEntry || this.dirty || this.blockEditor !== null || this.loadedEntry.on) continue;
+        const entryBefore = this.loadedEntry, seqBefore = this.loadSeq, keyBefore = this.loadedKey;
+        const myRefresh = ++this.refreshToken, epochBefore = bus.watchEpoch;
+        const wopts = { windows: this.isWinEntry(entryBefore) };
+        const fullPath = joinPath(entryBefore.root, entryBefore.path, wopts);
+        const caseOpts = this.caseOpts(entryBefore);
+        const full = normKey(fullPath, caseOpts);
+        const rootNorm = normKey(entryBefore.root, caseOpts);
+        const dirNorm = normKey(parentDir(fullPath, wopts), caseOpts);
+        const hit = paths.some((p) => {
+          const np = normKey(p, caseOpts);
+          return np === full || np === rootNorm || np === dirNorm;
+        });
+        if (!hit) continue;
+        try {
+          const fresh = await readTextFile(fullPath, { on: null });
+          if (!this.alive || this.dirty || this.blockEditor !== null || this.loadSeq !== seqBefore || this.loadedKey !== keyBefore || this.refreshToken !== myRefresh) continue;
+          this.applyFreshText(fresh, entryBefore, cx, epochBefore);
+        } catch {}
+      }
+    });
+  }
+
+  // Windows-style path semantics apply to local Windows hosts (not WSL) and drive/UNC roots.
+  isWinEntry(entry) {
+    if (!entry) return false;
+    const rootStr = String(entry.root ?? "");
+    if (/^(?:[a-zA-Z]:[\\/]|\\\\|\/\/[^/])/.test(rootStr)) return !entry.on || /^[a-zA-Z]:[\\/]|^\\\\/.test(rootStr);
+    if (entry.on) return false;
+    return window()?.platform === "windows" && !settings()?.wsl;
+  }
+
+  // Case-sensitive on remotes and POSIX hosts (matches the Files favorites keys).
+  caseOpts(entry) {
+    const win = this.isWinEntry(entry);
+    return { windows: win, caseInsensitive: win };
+  }
+
+  // One key per physical file: `/repo` + `docs/a.md` equals `/repo/docs` + `a.md`.
+  canonicalKey(entry) {
+    if (!entry?.path) return null;
+    const full = joinPath(entry.root, entry.path, { windows: this.isWinEntry(entry) });
+    return `${entry.on ?? ""}|${normKey(full, this.caseOpts(entry))}`;
+  }
+
+  cacheKey(entry) {
+    return this.canonicalKey(entry);
+  }
+
+  publishLoaded(cx) {
+    const bus = getBus();
+    bus.loadedBySpace ??= {};
+    const sid = this.loadedSpaceId ?? this.activeSpaceId;
+    if (sid) {
+      if (this.loadedEntry) bus.loadedBySpace[sid] = this.loadedEntry;
+      else delete bus.loadedBySpace[sid];
+    }
+    bus.wakeFiles?.();
+  }
+
+  // Apply a freshly read disk text to a CLEAN buffer (watch event, Space return, re-click).
+  applyFreshText(fresh, entry, cx, epoch = getBus().watchEpoch) {
+    const clearDoc = (message) => {
+      this.releaseEditors();
+      this.diskText = null;
+      this.workingText = "";
+      this.parsedDoc = { leading: "", blocks: [] };
+      this.canEdit = false;
+      this.fileError = message;
+      this.loading = false;
+      this.docSeq++;
+      cx.notify();
+    };
+    if (fresh === null) return clearDoc("This file is no longer available");
+    if (typeof fresh !== "string") return;
+    if (fresh.includes("\0")) return clearDoc("Binary file · no text preview");
+    if (fresh === this.diskText && !this.fileError) return;
+    if (!entry.on) {
+      const bus = getBus();
+      const ck = this.cacheKey(entry);
+      cachePut(bus, ck, fresh, epoch, true);
+    }
+    this.fileError = null;
+    this.loading = false;
+    this.applyLoadedText(fresh, false);
+    if (this.sourceEditor && this.sourceReadonly !== !this.canEdit) {
+      this.sourceEditor.release();
+      this.sourceEditor = null;
+    }
+    if (this.sourceEditor) {
+      this.sourceEditor.set_value(this.workingText);
+    } else if (!MD_RE.test(entry.path) || (this.viewMode === "edit" && (this.editStyle === "source" || !this.canEdit))) {
+      this.ensureSourceEditor();
+    }
+    cx.notify();
+  }
+
+  refreshCleanBufferFromDisk(cx) {
+    if (!this.loadedEntry || this.dirty || this.blockEditor !== null || checking()) return;
+    const entry = this.loadedEntry, seqBefore = this.loadSeq, keyBefore = this.loadedKey;
+    // Overlapping clean refreshes must never resolve out of order.
+    const myRefresh = ++this.refreshToken, epochBefore = getBus().watchEpoch;
+    const fullPath = joinPath(entry.root, entry.path, { windows: this.isWinEntry(entry) });
+    cx.spawn(async (cx) => {
+      let fresh;
+      try { fresh = await readTextFile(fullPath, { on: entry.on ?? null }); } catch { return; }
+      if (!this.alive || this.dirty || this.blockEditor !== null || this.loadSeq !== seqBefore || this.loadedKey !== keyBefore || this.refreshToken !== myRefresh) return;
+      this.applyFreshText(fresh, entry, cx, epochBefore);
+    });
+  }
+
+  // Watch the open local file's folder so files outside the Files tree still live-reload.
+  watchOpenFileDir(entry, cx) {
+    try { this.fileWatch?.cancel(); } catch {}
+    this.fileWatch = null;
+    const token = this.fileWatchToken = Symbol("fileWatch");
+    if (!entry?.root || !entry?.path || entry.on || checking()) return;
+    const keyForEntry = this.loadedKey;
+    const wopts = { windows: this.isWinEntry(entry) };
+    const fullPath = joinPath(entry.root, entry.path, wopts), dirPath = parentDir(fullPath, wopts);
+    const caseOpts = this.caseOpts(entry);
+    const fullNorm = normKey(fullPath, caseOpts), dirNorm = normKey(dirPath, caseOpts);
+    cx.spawn(async () => {
+      while (this.alive && this.fileWatchToken === token && this.loadedKey === keyForEntry) {
+        let paths;
+        try {
+          const pending = watchFolder(dirPath);
+          this.fileWatch = pending;
+          paths = await pending;
+        } catch {
+          return;
+        }
+        if (!this.alive || this.fileWatchToken !== token || this.loadedKey !== keyForEntry) return;
+        if (Array.isArray(paths) && paths.some((p) => { const n = normKey(p, caseOpts); return n === fullNorm || n === dirNorm; })) {
+          this.diskFn?.(paths);
+        }
+      }
+    });
+  }
+
+  listenCommands(cx) {
+    cx.spawn(async (cx) => {
+      for (;;) {
+        const cmd = await nextCommand();
+        if (!this.alive) break;
+        if (cmd === "toggle-mode") {
+          if (this.viewMode === "preview") {
+            this.enterEditMode(this.editStyle, cx);
+          } else {
+            this.commitActiveBlock();
+            this.sourceEditor?.blur();
+            this.viewMode = "preview";
+            cx.notify();
+          }
+        } else if (cmd === "edit-visual") {
+          this.enterEditMode("visual", cx);
+        } else if (cmd === "edit-source") {
+          this.enterEditMode("source", cx);
+        } else if (cmd === "preview") {
+          this.commitActiveBlock();
+          this.sourceEditor?.blur();
+          this.viewMode = "preview";
+          cx.notify();
+        } else if (cmd === "activate-first") {
+          this.enterEditMode("visual", cx);
+          if (this.parsedDoc.blocks.length > 0) this.activateBlock(0, cx);
+        } else if (cmd === "close") {
+          this.closeViewer(false, cx);
+        } else if (cmd.startsWith("open:")) {
+          const rawArg = cmd.slice(5).trim();
+          const space = spaces().find((s) => s.active);
+          const allPanes = panes();
+          const f = focused();
+          const pane = f?.pane ? allPanes.find((p) => p.pane === f.pane) : null;
+          const tabPane = !pane?.cwd && f?.tab ? allPanes.find((p) => p.tab === f.tab && p.cwd) : null;
+          const fallbackRoot = pane?.cwd || f?.cwd || tabPane?.cwd || space?.folder;
+          const isAbs = /^(?:[a-zA-Z]:[\\/]|\\\\|\/)/.test(rawArg);
+          const win = !space?.machine && (/^(?:[a-zA-Z]:[\\/]|\\\\)/.test(rawArg) || (window()?.platform === "windows" && !settings()?.wsl));
+          const cleanAbs = isAbs ? normSlash(rawArg, { windows: win }) : "";
+          const root = isAbs ? parentDir(cleanAbs, { windows: win }) : fallbackRoot;
+          const rel = isAbs ? cleanAbs.slice(cleanAbs.lastIndexOf("/") + 1) : rawArg;
+          if (space && root && rel) {
+            const bus = getBus();
+            ++bus.navToken;
+            bus.navTokenBySpace[space.id] = (bus.navTokenBySpace[space.id] ?? 0) + 1;
+            bus.bySpace[space.id] = { root, path: rel, on: space.machine ?? null, seq: nextBusSeq(bus) };
+            this.persistBySpace();
+            const viewerHidden = Boolean(findNode(layout(), "viewer")?.hidden);
+            if (!bus.viewerShown || viewerHidden) {
+              bus.viewerShown = true;
+              run("layout.show", { id: "viewer" });
+            }
+            bus.wakeFiles?.();
+            cx.notify();
+          }
+        }
+      }
+    });
+  }
+
+  syncOpenLinkRequest(bus) {
+    if (checking()) return;
+    const applyOne = (sid, rawReq) => {
+      if (!sid || !rawReq || typeof rawReq !== "object" || !rawReq.root || !rawReq.path) return;
+      const id = this.reqLinkId(rawReq);
+      if (!id || this.consumedLinkIdsBySpace[sid] === id) return;
+      const rawSeq = Number(rawReq.seq) || 0;
+      const cur = bus.bySpace[sid];
+      const curSeq = Number(cur?.seq) || 0;
+      const alreadyOnBus = cur && this.reqLinkId(cur) === id;
+      if (!alreadyOnBus) {
+        const adoptedSeq = Math.max(rawSeq, nextBusSeq(bus), curSeq + 1);
+        bus.bySpace[sid] = {
+          root: String(rawReq.root),
+          path: String(rawReq.path),
+          on: typeof rawReq.on === "string" ? rawReq.on : null,
+          seq: adoptedSeq,
+          linkId: id,
+          ...(typeof rawReq.anchor === "string" && rawReq.anchor ? { anchor: rawReq.anchor } : {}),
+        };
+        bus.lastSeq = Math.max(bus.lastSeq ?? 0, adoptedSeq);
+      }
+      const savedOk = this.persistBySpace();
+      const dirtyKey = this.loadedSpaceId === sid && this.dirty && this.loadedEntry
+        ? this.loadedKey
+        : (this.spaceBuffers.get(sid)?.dirty ? this.spaceBuffers.get(sid).loadedKey : null);
+      const awaitingDirtyConfirm = Boolean(dirtyKey && this.canonicalKey(bus.bySpace[sid]) !== dirtyKey);
+      if (savedOk && !awaitingDirtyConfirm) {
+        this.markSpaceLinkConsumed(sid, id);
+      }
+      bus.wakeFiles?.();
+    };
+
+    const map = shared("fileViewer.openLinks");
+    if (map && typeof map === "object" && !Array.isArray(map)) {
+      for (const [sid, req] of Object.entries(map)) applyOne(sid, req);
+    }
+    const legacy = shared("fileViewer.openLink");
+    if (legacy && typeof legacy === "object" && legacy.spaceId) {
+      applyOne(String(legacy.spaceId), legacy);
+    }
+  }
+
+  syncSpaceVisibility() {
+    if (checking()) return;
+    const bus = getBus();
+    this.syncOpenLinkRequest(bus);
+    const viewerNode = findNode(layout(), "viewer");
+    if (viewerNode) bus.viewerShown = !viewerNode.hidden;
+    const space = spaces().find((s) => s.active);
+    if (!space || space.id === this.lastSpaceId) return;
+    const switching = this.lastSpaceId !== undefined;
+    this.lastSpaceId = space.id;
+    const wantShown = Boolean(bus.bySpace[space.id]?.path);
+    if (switching && wantShown !== Boolean(bus.viewerShown)) {
+      bus.viewerShown = wantShown;
+      run(wantShown ? "layout.show" : "layout.hide", { id: "viewer" });
+      bus.wakeFiles?.();
+    }
+  }
+
+  editorSyntax() {
+    const t = theme();
+    return {
+      keyword: t.ansi5, string: t.ansi2, comment: t.dim, function: t.ansi4, type: t.ansi3, number: t.ansi1, constant: t.ansi6,
+      heading: t.ansi4, strong: t.foreground, emphasis: t.ansi3, code: t.ansi2, quote: t.dim, list: t.ansi5, link: t.ansi6,
+    };
+  }
+
+  ensureSourceEditor() {
+    if (this.sourceEditor || !this.loadedEntry) return;
+    const ext = this.loadedEntry.path.includes(".") ? this.loadedEntry.path.split(".").pop().toLowerCase() : "txt";
+    const s = settings();
+    const fontFamily = s?.font_family || s?.font;
+    this.sourceReadonly = !this.canEdit;
+    this.sourceEditor = EditorState.new({
+      language: LANG[ext] ?? ext,
+      readonly: !this.canEdit,
+      soft_wrap: this.softWrap,
+      ...(fontFamily ? { font_family: String(fontFamily) } : {}),
+      value: this.workingText,
+      syntax: this.editorSyntax(),
+    });
+    if (this.canEdit) {
+      this.sourceEditor.on("change", (_e, cx) => {
+        if (!this.sourceEditor) return;
+        this.workingText = this.sourceEditor.value();
+        this.parsedDoc = parseMarkdownBlocks(this.workingText);
+        this.docSeq++;
+        const nextDirty = this.workingText !== toLF(this.diskText);
+        const changed = nextDirty !== this.dirty || Boolean(this.note);
+        this.dirty = nextDirty;
+        this.note = null;
+        if (changed) cx.notify();
+      });
+    }
+  }
+
+  commitActiveBlock() {
+    if (this.activeBlock === null || !this.blockEditor) return;
+    this.blockEditor.blur();
+    this.blockEditor.release();
+    this.blockEditor = null;
+    this.activeBlock = null;
+    this.parsedDoc = parseMarkdownBlocks(this.workingText);
+    this.docSeq++;
+  }
+
+  // Map a block index through `commitActiveBlock()`, which re-parses and may split/merge blocks.
+  resolveIdxAfterCommit(idx) {
+    if (this.activeBlock === null || !this.blockEditor) return idx;
+    const doc = this.parsedDoc;
+    if (!doc.blocks[idx]) return idx;
+    doc.blocks[this.activeBlock].raw = this.blockEditor.value();
+    this.workingText = serializeBlocks(doc);
+    const [off] = this.blockOffsets(doc, idx);
+    this.commitActiveBlock();
+    return this.blockIndexAtOffset(off);
+  }
+
+  // [start, rawEnd, sepEnd] character offsets of a block inside the serialized document.
+  blockOffsets(doc, idx) {
+    let start = (doc.leading ?? "").length;
+    for (let k = 0; k < idx; k++) start += doc.blocks[k].raw.length + doc.blocks[k].sep.length;
+    const b = doc.blocks[idx];
+    return [start, start + b.raw.length, start + b.raw.length + b.sep.length];
+  }
+
+  blockIndexAtOffset(off) {
+    const { leading, blocks } = this.parsedDoc;
+    let pos = (leading ?? "").length;
+    if (off < pos) return -1;
+    for (let k = 0; k < blocks.length; k++) {
+      const len = blocks[k].raw.length + blocks[k].sep.length;
+      if (off < pos + len) return k;
+      pos += len;
+    }
+    return blocks.length - 1;
+  }
+
+  activateBlock(idx, cx) {
+    if (!this.canEdit) return;
+    if (this.activeBlock === idx && this.blockEditor) {
+      this.blockEditor.focus();
+      return;
+    }
+    idx = this.resolveIdxAfterCommit(idx);
+    this.commitActiveBlock();
+    const block = this.parsedDoc.blocks[idx];
+    if (!block) return;
+    this.activeBlock = idx;
+    const s = settings();
+    const fontFamily = s?.font_family || s?.font;
+    let lang = "markdown";
+    if (block.kind === "code") {
+      const m = /^ {0,3}(?:`{3,}|~{3,})\s*([a-z0-9_+-]+)/i.exec(block.raw);
+      if (m) lang = LANG[m[1].toLowerCase()] ?? m[1].toLowerCase();
+    }
+    this.blockEditor = EditorState.new({
+      language: lang,
+      readonly: false,
+      line_numbers: false,
+      folding: false,
+      soft_wrap: true,
+      ...(fontFamily ? { font_family: String(fontFamily) } : {}),
+      value: block.raw,
+      syntax: this.editorSyntax(),
+    });
+    this.blockEditor.on("change", (_e, cx) => {
+      if (!this.blockEditor || this.activeBlock === null) return;
+      const cur = this.parsedDoc.blocks[this.activeBlock];
+      if (!cur) return;
+      const prevLines = cur.raw.split("\n").length;
+      cur.raw = this.blockEditor.value();
+      const nextLines = cur.raw.split("\n").length;
+      this.workingText = serializeBlocks(this.parsedDoc);
+      if (this.sourceEditor) this.sourceEditor.set_value(this.workingText);
+      const nextDirty = this.workingText !== toLF(this.diskText);
+      const changed = nextDirty !== this.dirty || prevLines !== nextLines || Boolean(this.note);
+      this.dirty = nextDirty;
+      this.note = null;
+      if (changed) cx.notify();
+    });
+    this.blockEditor.focus();
+    cx.notify();
+  }
+
+  appendAndEditBlock(initialText, cx) {
+    if (!this.canEdit) return;
+    this.commitActiveBlock();
+    const blocks = this.parsedDoc.blocks;
+    if (blocks.length > 0) {
+      const last = blocks[blocks.length - 1];
+      if (!last.sep.includes("\n\n")) last.sep = "\n\n";
+    }
+    blocks.push({ kind: "paragraph", raw: initialText ?? "", sep: "\n" });
+    this.workingText = serializeBlocks(this.parsedDoc);
+    if (this.sourceEditor) this.sourceEditor.set_value(this.workingText);
+    this.dirty = this.workingText !== toLF(this.diskText);
+    this.activateBlock(blocks.length - 1, cx);
+  }
+
+  insertBlockBelow(idx, cx) {
+    if (!this.canEdit) return;
+    if (idx === this.activeBlock && this.blockEditor) {
+      // Locate the edited block by character offsets: committing may split it into several blocks.
+      const doc = this.parsedDoc;
+      doc.blocks[idx].raw = this.blockEditor.value();
+      this.workingText = serializeBlocks(doc);
+      const [, rawEnd] = this.blockOffsets(doc, idx);
+      this.commitActiveBlock();
+      idx = this.blockIndexAtOffset(Math.max(0, rawEnd - 1));
+      if (rawEnd === 0) idx = -1;
+    } else {
+      idx = this.resolveIdxAfterCommit(idx);
+      this.commitActiveBlock();
+    }
+    const blocks = this.parsedDoc.blocks;
+    const target = blocks[idx];
+    if (target && !target.sep.includes("\n\n")) target.sep = "\n\n";
+    blocks.splice(idx + 1, 0, { kind: "paragraph", raw: "", sep: "\n\n" });
+    this.workingText = serializeBlocks(this.parsedDoc);
+    if (this.sourceEditor) this.sourceEditor.set_value(this.workingText);
+    this.dirty = this.workingText !== toLF(this.diskText);
+    this.activateBlock(idx + 1, cx);
+  }
+
+  deleteBlock(idx, cx) {
+    if (!this.canEdit) return;
+    if (idx === this.activeBlock && this.blockEditor) {
+      const doc = this.parsedDoc;
+      doc.blocks[idx].raw = this.blockEditor.value();
+      const text = serializeBlocks(doc);
+      const [start, , end] = this.blockOffsets(doc, idx);
+      this.commitActiveBlock();
+      this.workingText = text.slice(0, start) + text.slice(end);
+      this.parsedDoc = parseMarkdownBlocks(this.workingText);
+    } else {
+      idx = this.resolveIdxAfterCommit(idx);
+      this.commitActiveBlock();
+      if (!this.parsedDoc.blocks[idx]) return;
+      this.parsedDoc.blocks.splice(idx, 1);
+      this.workingText = serializeBlocks(this.parsedDoc);
+    }
+    if (this.sourceEditor) this.sourceEditor.set_value(this.workingText);
+    this.dirty = this.workingText !== toLF(this.diskText);
+    this.docSeq++;
+    cx.notify();
+  }
+
+  toggleTaskCheckbox(blockIdx, lineIdx, cx, quoteDepth = 0) {
+    if (!this.canEdit) return;
+    // Committing the active block re-parses and may split/merge blocks (a heading above a task
+    // list can turn into a list item and merge with it): track the task line by character offset.
+    let offset = null;
+    if (this.activeBlock !== null && this.blockEditor) {
+      const doc = this.parsedDoc;
+      if (doc.blocks[blockIdx] && doc.blocks[this.activeBlock]) {
+        doc.blocks[this.activeBlock].raw = this.blockEditor.value();
+        this.workingText = serializeBlocks(doc);
+        const lines = doc.blocks[blockIdx].raw.split("\n");
+        offset = this.blockOffsets(doc, blockIdx)[0];
+        for (let k = 0; k < lineIdx && k < lines.length; k++) offset += lines[k].length + 1;
+      }
+    }
+    this.commitActiveBlock();
+    if (offset !== null) {
+      blockIdx = this.blockIndexAtOffset(offset);
+      const resolved = this.parsedDoc.blocks[blockIdx];
+      if (!resolved) return;
+      const rel = offset - this.blockOffsets(this.parsedDoc, blockIdx)[0];
+      if (rel < 0 || rel > resolved.raw.length) return;
+      lineIdx = resolved.raw.slice(0, rel).split("\n").length - 1;
+    }
+    const block = this.parsedDoc.blocks[blockIdx];
+    if (!block) return;
+    const nextRaw = toggleTaskLineInBlock(block.raw, lineIdx, quoteDepth);
+    if (nextRaw === null) return;
+    block.raw = nextRaw;
+    this.workingText = serializeBlocks(this.parsedDoc);
+    if (this.sourceEditor) this.sourceEditor.set_value(this.workingText);
+    this.dirty = this.workingText !== toLF(this.diskText);
+    this.note = null;
+    this.docSeq++;
+    cx.notify();
+  }
+
+  enterEditMode(style, cx) {
+    this.commitActiveBlock();
+    if (style === "visual" || style === "source") {
+      this.editStyle = style;
+      if (!checking()) {
+        try { localStorage.setItem("editStyle", style); } catch {}
+      }
+    }
+    if (this.editStyle === "source") {
+      this.commitActiveBlock();
+      this.ensureSourceEditor();
+      if (this.sourceEditor && this.sourceEditor.value() !== this.workingText) {
+        this.sourceEditor.set_value(this.workingText);
+      }
+    } else {
+      this.sourceEditor?.blur();
+      this.parsedDoc = parseMarkdownBlocks(this.workingText);
+    }
+    this.viewMode = "edit";
+    cx.notify();
+  }
+
+  applyLoadedText(rawText, resetMode) {
+    this.commitActiveBlock();
+    this.eol = detectEol(rawText);
+    this.diskText = rawText;
+    const lf = toLF(rawText);
+    const truncated = lf.length > 400000;
+    this.workingText = truncated ? lf.slice(0, 400000) + "\n… (file truncated)" : lf;
+    this.canEdit = !this.loadedEntry?.on && !truncated;
+    this.parsedDoc = parseMarkdownBlocks(this.workingText);
+    this.dirty = false;
+    this.note = null;
+    this.docSeq++;
+    if (resetMode && this.loadedEntry) {
+      this.viewMode = MD_RE.test(this.loadedEntry.path) ? "preview" : "edit";
+    }
+  }
+
+  snapshotBuffer() {
+    return {
+      loadedKey: this.loadedKey, loadedEntry: this.loadedEntry, diskText: this.diskText, eol: this.eol,
+      workingText: this.workingText, parsedDoc: this.parsedDoc, dirty: this.dirty, canEdit: this.canEdit,
+      viewMode: this.viewMode, editStyle: this.editStyle, fileError: this.fileError, note: this.note,
+      loadedSeqStamp: this.loadedSeqStamp,
+    };
+  }
+
+  restoreBuffer(saved, cx) {
+    this.releaseEditors();
+    this.loadSeq++;
+    this.loadedSpaceId = this.activeSpaceId;
+    Object.assign(this, {
+      loadedKey: saved.loadedKey, loadedEntry: saved.loadedEntry, diskText: saved.diskText, eol: saved.eol,
+      workingText: saved.workingText, parsedDoc: saved.parsedDoc, dirty: saved.dirty, canEdit: saved.canEdit,
+      viewMode: saved.viewMode, editStyle: saved.editStyle, fileError: saved.fileError, note: saved.note,
+      loadedSeqStamp: saved.loadedSeqStamp,
+    });
+    this.loading = false;
+    this.docSeq++;
+    const entry = this.loadedEntry;
+    if (entry && !this.fileError && (!MD_RE.test(entry.path) || (this.viewMode === "edit" && this.editStyle === "source"))) {
+      this.ensureSourceEditor();
+    }
+    this.watchOpenFileDir(entry, cx);
+    this.publishLoaded(cx);
+    if (entry && !this.dirty) this.refreshCleanBufferFromDisk(cx);
+  }
+
+  // Keep each Space's open file, unsaved edits and mode across Space switches.
+  switchSpace(spaceId, requestedKey, cx) {
+    this.commitActiveBlock();
+    if (this.activeSpaceId && this.loadedEntry && (this.diskText !== null || this.fileError)) {
+      this.spaceBuffers.set(this.activeSpaceId, this.snapshotBuffer());
+    }
+    this.releaseEditors();
+    this.activeSpaceId = spaceId;
+    this.pendingSwitch = null;
+    this.confirmClose = false;
+    const saved = spaceId ? this.spaceBuffers.get(spaceId) : null;
+    if (saved && (saved.loadedKey === requestedKey || saved.dirty)) {
+      this.restoreBuffer(saved, cx);
+      return;
+    }
+    if (spaceId) this.spaceBuffers.delete(spaceId);
+    this.loadSeq++;
+    this.loadedKey = null;
+    this.loadedEntry = null;
+    this.loadedSpaceId = spaceId;
+    this.diskText = null;
+    this.workingText = "";
+    this.parsedDoc = { leading: "", blocks: [] };
+    this.canEdit = false;
+    this.dirty = false;
+    this.note = null;
+    this.fileError = null;
+    this.loading = false;
+    this.docSeq++;
+    this.watchOpenFileDir(null, cx);
+    this.publishLoaded(cx);
+  }
+
+  loadEntry(entry, cx, { bypassCache = false } = {}) {
+    const reqSeq = ++this.loadSeq;
+    this.loadedSpaceId = activeSpace()?.id ?? null;
+    this.releaseEditors();
+    this.pendingSwitch = null;
+    this.confirmClose = false;
+    this.fileError = null;
+    this.diskText = null;
+    this.workingText = "";
+    this.parsedDoc = { leading: "", blocks: [] };
+    this.canEdit = false;
+    this.dirty = false;
+    this.note = null;
+
+    const nextKey = this.canonicalKey(entry);
+    this.loadedKey = nextKey;
+    this.loadedEntry = entry?.path ? { ...entry } : null;
+    this.loadedSeqStamp = entry?.seq ?? 0;
+    this.docSeq++;
+    this.watchOpenFileDir(this.loadedEntry, cx);
+    this.publishLoaded(cx);
+    if (this.loadedEntry && this.loadedSpaceId) {
+      if (this.persistBySpace() && entry?.linkId) {
+        this.markSpaceLinkConsumed(this.loadedSpaceId, entry.linkId);
+      }
+    }
+
+    if (!entry?.path || !entry?.root || checking()) {
+      this.loading = false;
+      return;
+    }
+
+    const isMd = MD_RE.test(entry.path);
+    this.viewMode = isMd ? "preview" : "edit";
+
+    // Remote files have no folder watcher, so they are never cached.
+    const bus = getBus();
+    const useCache = !entry.on;
+    const ck = this.cacheKey(entry);
+    const watchedRoot = bus.watchedRoot;
+    const epochAtStart = bus.watchEpoch;
+    // Reuse cached text only when it was just prefetched, or the Files watcher has covered it
+    // since the current watch root began (a stale epoch means the watcher missed changes).
+    const recentlyFetched = (Date.now() - (bus.freshAt?.get(ck) ?? 0)) < 1500;
+    const watchedByTree = Boolean(watchedRoot) && !watchedRoot.linuxSkipIgnored
+      && isWatchedByFilesTree(joinPath(entry.root, entry.path, { windows: this.isWinEntry(entry) }), watchedRoot, { windows: this.isWinEntry(entry) })
+      && bus.cacheEpoch?.get(ck) === bus.watchEpoch;
+    const cached = useCache && !entry.on && !bypassCache && (recentlyFetched || watchedByTree) ? bus.cache.get(ck) : undefined;
+
+    if (typeof cached === "string") {
+      bus.freshAt?.delete(ck);
+      this.applyLoadedText(cached, true);
+      this.loading = false;
+      if (entry.anchor) this.openAnchor(entry.anchor, cx);
+      if (!isMd) {
+        cx.spawn(async (cx) => {
+          if (this.loadSeq !== reqSeq) return;
+          this.ensureSourceEditor();
+          cx.notify();
+        });
+      }
+      return;
+    }
+
+    this.loading = true;
+    cx.spawn(async (cx) => {
+      try {
+        const text = await readTextFile(joinPath(entry.root, entry.path, { windows: this.isWinEntry(entry) }), { on: entry.on });
+        if (!this.alive || this.loadSeq !== reqSeq) return;
+        if (text === null) {
+          this.fileError = "This file is no longer available";
+          return;
+        }
+        if (text.includes("\0")) {
+          this.fileError = "Binary file · no text preview";
+          return;
+        }
+        if (useCache) cachePut(bus, ck, text, epochAtStart);
+        this.applyLoadedText(text, true);
+        if (entry.anchor) this.openAnchor(entry.anchor, cx);
+        if (!isMd) this.ensureSourceEditor();
+      } catch {
+        if (this.alive && this.loadSeq === reqSeq) {
+          this.fileError = "Cannot preview this file (binary, too large, or unreadable)";
+        }
+      } finally {
+        if (this.loadSeq === reqSeq) this.loading = false;
+        cx.notify();
+      }
+    });
+  }
+
+  // `afterSave(cx, spaceId, live)` runs once the write lands; `live` is false when the user
+  // switched Spaces while the write was in flight.
+  save(cx, afterSave) {
+    // A second Ctrl+S during an in-flight write would send a stale `expected` and report a false conflict.
+    if (this.saving) return;
+    if (!this.canEdit || !this.dirty || !this.loadedEntry) {
+      afterSave?.(cx, this.loadedSpaceId ?? this.activeSpaceId, true);
+      return;
+    }
+    const { root, path, on } = this.loadedEntry;
+    const keyAtStart = this.loadedKey;
+    const spaceIdAtStart = this.loadedSpaceId ?? this.activeSpaceId ?? activeSpace()?.id;
+    const reqAtStart = this.loadSeq;
+    const workingAtStart = this.workingText;
+    const outText = restoreEol(workingAtStart, this.eol);
+    const expected = this.diskText;
+    const entryAtStart = this.loadedEntry;
+    const wopts = { windows: this.isWinEntry(entryAtStart) };
+    const epochAtStart = getBus().watchEpoch;
+    this.saving = true;
+    cx.spawn(async (cx) => {
+      try {
+        await writeTextFile(joinPath(root, path, wopts), outText, expected);
+        const bus = getBus();
+        if (!on) cachePut(bus, this.cacheKey(entryAtStart), outText, epochAtStart, true);
+        // Update the parked buffer of the Space that started the save.
+        const buf = this.spaceBuffers.get(spaceIdAtStart);
+        if (buf && buf.loadedKey === keyAtStart) {
+          buf.diskText = outText;
+          buf.eol = detectEol(outText);
+          buf.dirty = buf.workingText !== toLF(outText);
+          buf.note = "Saved";
+        }
+        // And the live buffer, even after an A -> B -> A switch that bumped `loadSeq`.
+        const live = this.activeSpaceId === spaceIdAtStart && this.loadedKey === keyAtStart;
+        if (live) {
+          this.diskText = outText;
+          this.eol = detectEol(outText);
+          this.dirty = this.workingText !== toLF(outText);
+          this.note = "Saved";
+        }
+        const stillDirty = live ? this.dirty : Boolean(buf?.dirty);
+        if (afterSave && !stillDirty) afterSave(cx, spaceIdAtStart, live, keyAtStart);
+      } catch {
+        const message = "File changed on disk — reopen before saving";
+        const snap = this.spaceBuffers.get(spaceIdAtStart);
+        if (snap?.loadedKey === keyAtStart) snap.note = message;
+        // Also the live buffer, even after an A -> B -> A switch that bumped `loadSeq`.
+        if (this.activeSpaceId === spaceIdAtStart && this.loadedKey === keyAtStart) this.note = message;
+      } finally {
+        this.saving = false;
+        cx.notify();
+      }
+    });
+  }
+
+  closeViewer(force, cx, targetSpaceId = this.loadedSpaceId, expectedKey = undefined) {
+    if (this.dirty && !force) {
+      this.confirmClose = true;
+      cx.notify();
+      return;
+    }
+    const bus = getBus();
+    const spaceId = targetSpaceId ?? this.activeSpaceId ?? activeSpace()?.id;
+    // Save & Close: a newer file opened in that Space while the write ran must survive.
+    if (expectedKey !== undefined && spaceId) {
+      const current = bus.bySpace[spaceId];
+      if (current?.path && this.canonicalKey(current) !== expectedKey) {
+        this.confirmClose = false;
+        cx.notify();
+        return;
+      }
+    }
+    if (spaceId && spaceId !== activeSpace()?.id && spaceId !== this.activeSpaceId) {
+      // Closing a Space that is no longer in front: never touch the active Space's file or viewer.
+      delete bus.bySpace[spaceId];
+      delete bus.loadedBySpace?.[spaceId];
+      this.spaceBuffers.delete(spaceId);
+      this.persistBySpace();
+      return;
+    }
+    this.confirmClose = false;
+    this.pendingSwitch = null;
+    this.dirty = false;
+    if (spaceId) {
+      delete bus.bySpace[spaceId];
+      this.spaceBuffers.delete(spaceId);
+      this.persistBySpace();
+    }
+    this.loadEntry(null, cx);
+    // Herdr may already be showing another Space whose render has not reached us yet: read the live
+    // active Space, never `this.activeSpaceId`, before hiding the shared viewer panel.
+    const currentActiveId = spaces().find((s) => s.active)?.id ?? null;
+    if (currentActiveId === (spaceId ?? null)) {
+      bus.viewerShown = false;
+      run("layout.hide", { id: "viewer" });
+    }
+    bus.wakeFiles?.();
+    cx.notify();
+  }
+
+  revealCurrentFile(cx) {
+    const entry = this.loadedEntry, space = activeSpace();
+    if (!entry?.path || !entry.root || !space || this.loadedSpaceId !== space.id) return;
+    if (findNode(layout(), "files")?.hidden) run("layout.show", { id: "files" });
+    const bus = getBus();
+    const seq = nextBusSeq(bus);
+    const request = {
+      id: `${seq}-${Math.random().toString(36).slice(2, 8)}`,
+      seq, spaceId: space.id, root: entry.root, path: entry.path,
+      fullPath: joinPath(entry.root, entry.path, { windows: this.isWinEntry(entry) }), on: entry.on ?? null,
+    };
+    bus.revealRequest = request;
+    try { setShared("fileViewer.revealRequest", request); } finally { bus.wakeFiles?.(); }
+  }
+
+  openLink(url, cx) {
+    if (!url) return;
+    const generation = ++this.wikiLinkGeneration;
+    if (/^https?:\/\//i.test(url)) {
+      cx.open_url(url);
+      return;
+    }
+    if (url.startsWith("#")) {
+      this.openAnchor(url.slice(1), cx);
+      return;
+    }
+    if (!this.loadedEntry) return;
+    const entry = this.loadedEntry;
+    const space = activeSpace();
+    if (!space) return;
+    const windows = this.isWinEntry(entry);
+    if (/^wikilink:\/\//i.test(url)) {
+      const candidates = resolveWikilinkTargets(entry, url, { windows });
+      const bus = getBus(), nav = bus.navTokenBySpace[space.id], load = this.loadSeq;
+      const current = () => this.alive && this.wikiLinkGeneration === generation && this.loadSeq === load
+        && activeSpace()?.id === space.id && bus.navTokenBySpace[space.id] === nav;
+      cx.spawn(async (cx) => {
+        for (const target of candidates) {
+          let result;
+          try {
+            result = await readTextFile(joinPath(target.root, target.path, { windows }), { on: entry.on ?? null });
+          } catch {}
+          if (!current()) return;
+          if (typeof result === "string") {
+            this.navigateToLink(target, target.anchor, entry, space, cx);
+            return;
+          }
+        }
+      });
+      return;
+    }
+    const hashIdx = url.indexOf("#");
+    const anchor = hashIdx >= 0 ? url.slice(hashIdx + 1).trim() : "";
+    const clean = url.split("#")[0].split("?")[0];
+    if (!clean) return;
+    const target = resolveLinkTarget(entry, clean, { windows });
+    if (!target) return;
+    this.navigateToLink(target, anchor, entry, space, cx);
+  }
+
+  navigateToLink(target, anchor, entry, space, cx) {
+    const bus = getBus();
+    const prevSeq = Number(bus.bySpace[space.id]?.seq) || 0;
+    ++bus.navToken;
+    bus.navTokenBySpace[space.id] = (bus.navTokenBySpace[space.id] ?? 0) + 1;
+    bus.bySpace[space.id] = {
+      root: target.root,
+      path: target.path,
+      on: entry.on,
+      seq: Math.max(nextBusSeq(bus), prevSeq + 1),
+      ...(anchor ? { anchor } : {}),
+    };
+    this.persistBySpace();
+    bus.wakeFiles?.();
+    cx.notify();
+  }
+
+  // `#heading-slug` links: jump to the heading block (activating it in Visual mode).
+  openAnchor(rawSlug, cx) {
+    let slug = String(rawSlug ?? "");
+    try { slug = decodeURIComponent(slug); } catch {}
+    const visual = this.viewMode === "edit" && this.editStyle === "visual";
+    const footnotes = this.markdownPresentation().footnotes;
+    if (slug.startsWith("fn-") && footnotes.has(slug.slice(3))) {
+      if (visual && this.canEdit) this.commitActiveBlock();
+      const scroll = visual ? this.visualScroll : this.viewMode === "preview" ? this.previewScroll : null;
+      scroll?.scroll_to_item(this.parsedDoc.blocks.length + [...this.markdownPresentation().footnotes.keys()].indexOf(slug.slice(3)) + 1);
+      cx.notify();
+      return;
+    }
+    slug = headingSlug(slug.replace(/-/g, " "));
+    if (!slug) return;
+    let idx = this.parsedDoc.blocks.findIndex((b) => b.kind === "heading"
+      && headingSlug(b.raw.split("\n")[0].replace(/^ {0,3}#{1,6}\s*/, "").replace(/\s+#+\s*$/, "")) === slug);
+    if (idx < 0) return;
+    this.anchorBlock = idx;
+    // Consume the anchor in every mode: scroll Preview / Visual straight to the heading block.
+    if (visual && this.canEdit) {
+      this.activateBlock(idx, cx);
+      if (this.activeBlock !== null) idx = this.activeBlock;
+    }
+    try {
+      if (visual) this.visualScroll?.scroll_to_item(idx);
+      else if (this.viewMode === "preview") this.previewScroll?.scroll_to_item(idx);
+    } catch {}
+    this.anchorBlock = null;
+    cx.notify();
+  }
+
+  ensureOutlineSearchState() {
+    if (this.outlineSearchState || checking()) return;
+    try {
+      const state = InputState.new({ placeholder: "Search...", value: this.outlineQuery });
+      state.on("change", (_e, cx) => {
+        this.outlineQuery = state.value();
+        cx.notify();
+      });
+      this.outlineSearchState = state;
+    } catch {}
+  }
+
+  clampOutlineWidth(width) {
+    const maxW = Math.max(220, Math.min(480, Math.floor((this.viewerWidth ?? 640) * 0.55)));
+    return Math.round(Math.max(160, Math.min(maxW, Number(width) || 232)));
+  }
+
+  toggleOutline(cx) {
+    this.outlineOpen = !this.outlineOpen;
+    this.outlineDrag = null;
+    try { localStorage.setItem("outlineOpen", this.outlineOpen ? "1" : "0"); } catch {}
+    if (!this.outlineOpen) this.outlineSearchState?.blur();
+    cx.notify();
+  }
+
+  toggleOutlineSearch(cx) {
+    this.outlineSearchOpen = !this.outlineSearchOpen;
+    if (this.outlineSearchOpen) {
+      this.ensureOutlineSearchState();
+      this.outlineSearchState?.focus();
+    } else {
+      this.outlineQuery = "";
+      this.outlineSearchState?.set_value("");
+      this.outlineSearchState?.blur();
+    }
+    cx.notify();
+  }
+
+  jumpToOutlineNode(node, cx) {
+    if (!node) return;
+    this.activeOutlineId = node.id;
+    const visual = this.viewMode === "edit" && this.editStyle === "visual";
+    if (visual) {
+      this.commitActiveBlock();
+      try { this.visualScroll?.scroll_to_item(node.blockIdx, "top"); } catch {}
+    } else if (this.viewMode === "preview") {
+      try { this.previewScroll?.scroll_to_item(node.blockIdx, "top"); } catch {}
+    } else if (this.sourceEditor) {
+      try {
+        this.sourceEditor.set_selected_range({ start: node.charOffset, end: node.charOffset });
+        this.sourceEditor.focus();
+      } catch {}
+    }
+    cx.notify();
+  }
+
+  renderOutlineNodes(nodes, queryActive, t, cx) {
+    return nodes.map((node) => {
+      const hasChildren = node.children.length > 0;
+      const collapsed = !queryActive && this.outlineCollapsed.has(node.id);
+      const isActive = this.activeOutlineId === node.id;
+      const row = h_flex().id(`outline-row-${node.id}`).w_full().min_w(0).items_start().gap(4).px(4).py(4).rounded(5).cursor_pointer()
+        .when(isActive, (el) => el.bg(t.selected).text_color(t.foreground))
+        .when(!isActive, (el) => el.text_color(t.muted).hover((s) => s.bg(t.hover).text_color(t.foreground)))
+        .on_click((_e, cx) => this.jumpToOutlineNode(node, cx))
+        .child(
+          hasChildren
+            ? div().id(`outline-fold-${node.id}`).size(16).mt(1).flex_none().rounded(4).flex().items_center().justify_center().cursor_pointer()
+                .text_color(t.dim).hover((s) => s.bg(t.hover).text_color(t.foreground))
+                .accessibility_label(collapsed ? "Expand section" : "Collapse section")
+                .on_click((_e, cx) => {
+                  cx.stop_propagation();
+                  if (this.outlineCollapsed.has(node.id)) this.outlineCollapsed.delete(node.id);
+                  else this.outlineCollapsed.add(node.id);
+                  cx.notify();
+                })
+                .child(svg(`mods/file-viewer/${collapsed ? "chevron-right" : "chevron-down"}.svg`).size(11).flex_none())
+            : div().w(4).flex_none()
+        )
+        .child(div().flex_1().min_w(0).text_size(12.5).when(isActive, (el) => el.font_medium()).child(node.text));
+
+      if (!hasChildren || collapsed) return row;
+      return v_flex().id(`outline-branch-${node.id}`).w_full().min_w(0).gap(2)
+        .child(row)
+        .child(
+          v_flex().w_full().min_w(0).ml(11).pl(10).gap(2).border_l_1().border_color(t.border)
+            .children(this.renderOutlineNodes(node.children, queryActive, t, cx))
+        );
+    });
+  }
+
+  renderOutlinePane(t, cx) {
+    const fullTree = extractOutlineTree(this.parsedDoc);
+    const parentIds = collectParentIds(fullTree);
+    const allCollapsed = parentIds.size > 0 && [...parentIds].every((id) => this.outlineCollapsed.has(id));
+    const queryActive = Boolean(this.outlineQuery.trim());
+    const visibleTree = filterOutlineTree(fullTree, this.outlineQuery);
+
+    const toolBtn = (id, iconName, active, tip, onClick) =>
+      div().id(id).size(26).flex_none().rounded(6).flex().items_center().justify_center().cursor_pointer()
+        .accessibility_label(tip)
+        .tooltip(tip)
+        .when(active, (el) => el.bg(t.selected).text_color(t.accent))
+        .when(!active, (el) => el.text_color(t.muted).hover((s) => s.bg(t.hover).text_color(t.foreground)))
+        .on_click(onClick)
+        .child(svg(`mods/file-viewer/${iconName}.svg`).size(14).flex_none());
+
+    const topBar = h_flex().h(34).flex_none().px(8).gap(4).items_center().justify_center()
+      .child(toolBtn("outline-search-toggle", "search", this.outlineSearchOpen, this.outlineSearchOpen ? "Hide search" : "Search headings", (_e, cx) => this.toggleOutlineSearch(cx)))
+      .when(parentIds.size > 0, (bar) =>
+        bar.child(toolBtn(
+          "outline-collapse-all",
+          allCollapsed ? "expand-all" : "collapse-all",
+          false,
+          allCollapsed ? "Expand all headings" : "Collapse all headings",
+          (_e, cx) => {
+            if (allCollapsed) this.outlineCollapsed.clear();
+            else this.outlineCollapsed = new Set(parentIds);
+            cx.notify();
+          }
+        ))
+      );
+
+    return v_flex().id("viewer-outline").w(this.clampOutlineWidth(this.outlineWidth)).h_full().min_h(0).flex_none().bg(t.background)
+      .child(topBar)
+      .when(this.outlineSearchOpen, (panel) => {
+        this.ensureOutlineSearchState();
+        return panel.child(
+          h_flex().mx(8).mb(6).h(30).px(8).gap(6).items_center().rounded(6).bg(t.raised).border_1().border_color(t.border)
+            .child(svg("mods/file-viewer/search.svg").size(13).flex_none().text_color(t.dim))
+            .when(Boolean(this.outlineSearchState), (box) =>
+              box.child(div().flex_1().min_w(0).child(Input.new(this.outlineSearchState)))
+            )
+            .when(Boolean(this.outlineQuery), (box) =>
+              box.child(
+                div().id("outline-search-clear").size(18).flex_none().rounded(4).flex().items_center().justify_center().cursor_pointer()
+                  .text_color(t.dim).hover((s) => s.bg(t.hover).text_color(t.foreground))
+                  .tooltip("Clear search")
+                  .on_click((_e, cx) => {
+                    this.outlineQuery = "";
+                    this.outlineSearchState?.set_value("");
+                    cx.notify();
+                  })
+                  .child(svg("mods/file-viewer/close.svg").size(11).flex_none())
+              )
+            )
+        );
+      })
+      .child(
+        v_flex().id("outline-scroll").flex_1().min_h(0).overflow_y_scrollbar().mode("hover").px(8).py(6).gap(2)
+          .when(visibleTree.length > 0, (list) => list.children(this.renderOutlineNodes(visibleTree, queryActive, t, cx)))
+          .when(visibleTree.length === 0, (list) =>
+            list.child(div().px(8).py(12).text_size(12).text_color(t.dim).child(queryActive ? "No matching headings" : "No headings"))
+          )
+      );
+  }
+  formatToolbarAction(kind, cx) {
+    if (!this.canEdit) return;
+    if (this.editStyle === "source") {
+      this.ensureSourceEditor();
+      if (!this.sourceEditor) return;
+      applyFormatToState(this.sourceEditor, kind);
+      this.sourceEditor.focus();
+      cx.notify();
+      return;
+    }
+    if (this.activeBlock === null || !this.blockEditor) {
+      const seed = LINE[kind] ? `${LINE[kind]}` : kind === "rule" ? "---" : "";
+      this.appendAndEditBlock(seed, cx);
+      if (INLINE[kind] && this.blockEditor) applyFormatToState(this.blockEditor, kind);
+      cx.notify();
+      return;
+    }
+    applyFormatToState(this.blockEditor, kind);
+    this.blockEditor.focus();
+    cx.notify();
+  }
+
+  renderToolbar(t) {
+    return h_flex().flex_none().flex_wrap().gap(2).px(10).py(5).items_center()
+      .children(TOOLS.map((tool) => tool === null
+        ? div().w(1).h(14).mx(4).bg(t.border)
+        : div().id(`vfmt-${tool[0]}`).size(26).flex_none().flex().items_center().justify_center().rounded(5).cursor_pointer()
+          .text_color(t.muted)
+          .hover((st) => st.bg(t.hover).text_color(t.foreground))
+          .accessibility_label(tool[1])
+          .tooltip(tool[1])
+          .on_click((_e, cx) => this.formatToolbarAction(tool[0], cx))
+          .child(svg(`mods/file-viewer/fmt-${tool[2]}.svg`).size(tool[3]).flex_none())
+      ));
+  }
+
+  getMermaidGeometry(source, palette) {
+    if (typeof source !== "string" || !source.trim()) return { ok: false, reason: "Empty Mermaid diagram" };
+    const baseKey = mermaidCacheKey(source, palette);
+    const hit = mermaidCompileCache.get(baseKey);
+    if (hit) {
+      mermaidCompileCache.delete(baseKey);
+      mermaidCompileCache.set(baseKey, hit);
+      return hit;
+    }
+    const res = compileMermaidSvg(source, palette);
+    const entry = res.ok
+      ? { ok: true, baseKey, svg: res.svg, width: res.width, height: res.height }
+      : { ok: false, reason: res.reason };
+    mermaidCompileCache.set(baseKey, entry);
+    while (mermaidCompileCache.size > MERMAID_CACHE_MAX) mermaidCompileCache.delete(mermaidCompileCache.keys().next().value);
+    return entry;
+  }
+
+  ensureMermaidAsset(geom, dispW, dispH, assetKey, cx) {
+    const cached = mermaidMemCache.get(assetKey);
+    if (cached) {
+      mermaidMemCache.delete(assetKey);
+      mermaidMemCache.set(assetKey, cached);
+      if (cached.status === "ready") return { ready: true, status: "ready", relPath: cached.relPath };
+      if (cached.status === "error") return { ready: false, status: "error" };
+      return { ready: false, status: "writing" };
+    }
+    // `herdr-app check` must not touch the disk.
+    if (checking()) return { ready: false, status: "writing" };
+
+    const fileName = assetKey + ".svg";
+    const svgOut = scaleSvgForDisplay(geom.svg, dispW, dispH);
+    const fresh = { status: "writing", relPath: "data/file-viewer/mermaid/" + fileName, error: null };
+    mermaidMemCache.set(assetKey, fresh);
+    while (mermaidMemCache.size > MERMAID_CACHE_MAX) mermaidMemCache.delete(mermaidMemCache.keys().next().value);
+    cx.spawn(async (cx) => {
+      try {
+        const dir = appHome().replace(/\\/g, "/") + "/data/file-viewer/mermaid";
+        if (!cacheDirReady) { await fs.mkdir(dir, { recursive: true }); cacheDirReady = true; }
+        const file = `${dir}/${fileName}`;
+        if (!(await fs.exists(file))) {
+          await fs.writeFile(file, svgOut);
+        }
+        try {
+          let lru = [];
+          try {
+            const parsed = JSON.parse(localStorage.getItem("mermaidLru") ?? "[]");
+            if (Array.isArray(parsed)) lru = parsed.filter((x) => typeof x === "string");
+          } catch { /* ignore */ }
+          lru = lru.filter((x) => x !== fileName);
+          lru.push(fileName);
+          const names = (await fs.readdir(dir)).filter((n) => /^m-[0-9a-f]+(?:-w\d+)?\.svg$/.test(n));
+          if (names.length > MERMAID_CACHE_MAX) {
+            const rank = new Map(lru.map((n, i) => [n, i]));
+            const removable = names
+              .filter((n) => n !== fileName && !mermaidMemCache.has(n.slice(0, -4)))
+              .sort((a, b) => (rank.get(a) ?? -1) - (rank.get(b) ?? -1));
+            const dropCount = Math.max(0, names.length - MERMAID_CACHE_MAX);
+            for (const victim of removable.slice(0, dropCount)) {
+              try { await fs.unlink(`${dir}/${victim}`); } catch { /* skip */ }
+              lru = lru.filter((x) => x !== victim);
+            }
+          }
+          if (lru.length > MERMAID_CACHE_MAX * 2) lru = lru.slice(-MERMAID_CACHE_MAX);
+          try { localStorage.setItem("mermaidLru", JSON.stringify(lru)); } catch { /* ignore */ }
+        } catch { /* pruning is best effort */ }
+        fresh.status = "ready";
+      } catch (e) {
+        fresh.status = "error";
+        fresh.error = String(e?.message ?? e);
+      }
+      if (this.alive) cx.notify();
+    });
+    return { ready: false, status: "writing" };
+  }
+
+  renderMermaidCard(block, idx, mermaidSrc, t, opts, cx) {
+    const visualEditable = Boolean(opts?.visualEditable);
+    const editBlockIndex = opts?.editBlockIndex ?? idx;
+    const fontFamily = opts?.fontFamily;
+    const key = `${this.loadedKey ?? ""}#${idx}`;
+    const lum = (hex) => {
+      const m = /^#?([0-9a-f]{6})/i.exec(String(hex ?? ""));
+      if (!m) return 0;
+      const n = parseInt(m[1], 16);
+      return (0.2126 * ((n >> 16) & 255) + 0.7152 * ((n >> 8) & 255) + 0.0722 * (n & 255)) / 255;
+    };
+    const isDark = lum(t.background ?? t.raised) < 0.5;
+    const palette = deriveMermaidPalette(t, isDark);
+    const geom = this.getMermaidGeometry(mermaidSrc, palette);
+    const showSource = this.mermaidSourceOpen.has(key);
+    const zoom100 = this.mermaidZoomActual.has(key);
+
+    let needsScaleDown = false, dispW = 0, dispH = 0, assetState = { ready: false, status: "error" };
+    if (geom.ok) {
+      // `on_size_change` reports logical px directly (`gpui-kit.d.ts:746`).
+      const rawAvailW = Math.max(200, Math.floor((this.viewerWidth ?? 520) - 74));
+      const fitW = Math.max(200, Math.floor(rawAvailW / 8) * 8);
+      needsScaleDown = geom.width > fitW;
+      dispW = zoom100 || !needsScaleDown ? Math.round(geom.width) : fitW;
+      dispH = Math.max(24, Math.round(geom.height * (dispW / geom.width)));
+      const assetKey = zoom100 || !needsScaleDown ? geom.baseKey : `${geom.baseKey}-w${dispW}`;
+      assetState = this.ensureMermaidAsset(geom, dispW, dispH, assetKey, cx);
+    }
+    const asset = geom.ok ? { ok: true, ...assetState } : geom;
+    const btn = (id) => div().id(id).size(22).flex_none().rounded(5).flex().items_center().justify_center().cursor_pointer();
+    const wantSource = !asset.ok || showSource || asset.status === "error";
+
+    const header = h_flex().h(28).flex_none().px(12).gap(6).items_center()
+      .child(div().text_size(11).font_medium().text_color(t.dim).child("Mermaid"))
+      .child(
+        div().flex_1().min_w(0).when(!asset.ok, (el) =>
+          el.child(div().truncate().text_size(11).text_color(t.muted).child(asset.reason))
+        )
+      )
+      .child(
+        h_flex().gap(3).items_center()
+          .when(asset.ok && !showSource && needsScaleDown, (el) =>
+            el.child(
+              div().id(`mermaid-zoom-${idx}`).px(6).h(20).flex_none().rounded(5).flex().items_center().justify_center().cursor_pointer()
+                .text_size(10.5).font_medium().text_color(zoom100 ? t.accent : t.dim)
+                .hover((s) => s.bg(t.hover).text_color(t.foreground))
+                .accessibility_label(zoom100 ? "Fit diagram to panel width" : "View at 100% scale")
+                .tooltip(zoom100 ? "Fit diagram to panel width" : "View at 100% scale (scroll horizontally)")
+                .on_click((_e, cx) => {
+                  cx.stop_propagation();
+                  if (this.mermaidZoomActual.has(key)) this.mermaidZoomActual.delete(key); else this.mermaidZoomActual.add(key);
+                  cx.notify();
+                })
+                .child(zoom100 ? "Fit" : "1:1")
+            )
+          )
+          .when(asset.ok, (el) =>
+            el.child(
+              btn(`mermaid-src-${idx}`)
+                .text_color(showSource ? t.accent : t.dim)
+                .hover((s) => s.bg(t.hover).text_color(t.foreground))
+                .accessibility_label(showSource ? "Show diagram" : "View Mermaid source")
+                .tooltip(showSource ? "Show diagram" : "View Mermaid source")
+                .on_click((_e, cx) => {
+                  cx.stop_propagation();
+                  if (this.mermaidSourceOpen.has(key)) this.mermaidSourceOpen.delete(key); else this.mermaidSourceOpen.add(key);
+                  cx.notify();
+                })
+                .child(svg("mods/file-viewer/mode-source.svg").size(13).flex_none())
+            )
+          )
+          .when(visualEditable, (el) =>
+            el.child(
+              btn(`mermaid-edit-${idx}`)
+                .text_color(t.dim)
+                .hover((s) => s.bg(t.hover).text_color(t.foreground))
+                .accessibility_label("Edit Mermaid block")
+                .tooltip("Edit Mermaid block")
+                .on_click((_e, cx) => { cx.stop_propagation(); this.activateBlock(editBlockIndex, cx); })
+                .child(svg("mods/file-viewer/mode-visual.svg").size(13).flex_none())
+            )
+          )
+      );
+
+    let body;
+    if (wantSource) {
+      const lines = mermaidSrc.split("\n");
+      body = v_flex().id(`mermaid-code-${idx}`).w_full().px(14).py(14).gap(2)
+        .when(visualEditable, (el) => el.cursor_pointer().on_click((_e, cx) => { cx.stop_propagation(); this.activateBlock(editBlockIndex, cx); }))
+        .children(lines.map((line) =>
+          div().w_full().min_w(0).text_size(12).text_color(t.foreground)
+            .when(Boolean(fontFamily), (d) => d.font_family(String(fontFamily)))
+            .child(line === "" ? " " : line)
+        ));
+    } else if (!asset.ready) {
+      body = v_flex().w_full().h(dispH + 32).items_center().justify_center().text_size(11.5).text_color(t.dim).child("Rendering diagram…");
+    } else if (zoom100 && needsScaleDown) {
+      body = h_flex().id(`mermaid-scroll-${idx}`).w_full().h(dispH + 36).overflow_x_scrollbar().px(16).py(16)
+        .when(!visualEditable, (el) => el.cursor_pointer().tooltip("Click to fit diagram to panel width").on_click((_e, cx) => {
+          cx.stop_propagation();
+          this.mermaidZoomActual.delete(key);
+          cx.notify();
+        }))
+        .child(image(asset.relPath).w(dispW).h(dispH).flex_none());
+    } else {
+      body = h_flex().id(`mermaid-fit-${idx}`).w_full().px(16).py(16).items_center().justify_center()
+        .when(visualEditable, (el) => el.cursor_pointer().on_click((_e, cx) => { cx.stop_propagation(); this.activateBlock(editBlockIndex, cx); }))
+        .when(!visualEditable && needsScaleDown, (el) => el.cursor_pointer().tooltip("Click to zoom 1:1 (scroll horizontally)").on_click((_e, cx) => {
+          cx.stop_propagation();
+          this.mermaidZoomActual.add(key);
+          cx.notify();
+        }))
+        .child(image(asset.relPath).w(dispW).h(dispH).flex_none());
+    }
+
+    return v_flex().id("mermaid-card-" + idx).w_full().min_w(0).rounded(10).bg(t.raised ?? t.surface).border_1().border_color(t.border).overflow_hidden()
+      .child(header)
+      .child(div().h(1).w_full().flex_none().bg(t.border))
+      .child(body);
+  }
+
+  renderActiveBlock(block, idx, t, fontFamily, fontSize) {
+      const lineCount = Math.max(1, block.raw.split("\n").length);
+      const editorHeight = Math.max(54, Math.min(360, lineCount * 22 + 20));
+      const badge = KIND_LABELS[block.kind] ?? "Block";
+      const miniBtn = (id, icon, label, hoverColor, onClick) =>
+        div().id(id).size(22).flex_none().rounded(5).flex().items_center().justify_center().cursor_pointer()
+          .text_color(t.muted)
+          .hover((st) => st.bg(t.hover).text_color(hoverColor))
+          .accessibility_label(label)
+          .tooltip(label)
+          .on_click((_e, cx) => { cx.stop_propagation(); onClick(cx); })
+          .child(svg(`mods/file-viewer/${icon}.svg`).size(13).flex_none());
+
+      return v_flex().id(`vblock-active-${idx}`).w_full().rounded(8).bg(t.raised).border_1().border_color(t.accent + "70").overflow_hidden()
+        .on_click((_e, cx) => cx.stop_propagation())
+        .on_key_down((e, cx) => {
+          if (e.keystroke === "escape") {
+            cx.stop_propagation();
+            this.commitActiveBlock();
+            cx.notify();
+          }
+        })
+        .child(
+          h_flex().h(28).px(8).gap(6).items_center().justify_between()
+            .child(div().pl(2).text_size(11).text_color(t.dim).child(badge))
+            .child(
+              h_flex().gap(2).items_center()
+                .child(miniBtn(`vb-add-${idx}`, "plus", "Insert block below", t.foreground, (cx) => this.insertBlockBelow(idx, cx)))
+                .child(miniBtn(`vb-del-${idx}`, "trash", "Delete block", t.ansi1, (cx) => this.deleteBlock(idx, cx)))
+                .child(
+                  div().id(`vb-done-${idx}`).size(22).flex_none().rounded(5).flex().items_center().justify_center().cursor_pointer()
+                    .bg(t.selected).text_color(t.foreground)
+                    .hover((st) => st.bg(t.hover))
+                    .accessibility_label("Done editing block (Esc)")
+                    .tooltip("Done (Esc)")
+                    .on_click((_e, cx) => { cx.stop_propagation(); this.commitActiveBlock(); cx.notify(); })
+                    .child(svg("mods/file-viewer/check.svg").size(13).flex_none())
+                )
+            )
+        )
+        .child(div().h(1).w_full().flex_none().bg(t.border))
+        .child(
+          fontFamily
+            ? Editor.new(this.blockEditor).font_family(String(fontFamily)).text_size(Number(fontSize)).h(editorHeight).w_full()
+            : Editor.new(this.blockEditor).text_size(Number(fontSize)).h(editorHeight).w_full()
+        );
+  }
+
+  markdownPresentation() {
+    const text = this.workingText;
+    if (text === this.presentation?.text) return this.presentation;
+    const first = this.parsedDoc.blocks[0];
+    const start = first?.kind === "frontmatter" ? first.raw.length + first.sep.length : 0;
+    const visible = text.slice(0, start) + stripExtendedComments(text.slice(start), { preserveOffsets: true });
+    this.presentation = { text, visible, linkDefs: extractLinkDefinitions(visible.replaceAll("\0", "")),
+      footnotes: extractFootnoteDefinitions(visible, { commentsStripped: true }) };
+    return this.presentation;
+  }
+
+  markdownText(id, raw, state, transform = true) {
+    const text = transform ? transformExtendedMarkdown(raw, { footnotes: state.footnotes }) : raw;
+    return TextView.markdown(`md-${state.visual ? "visual" : "preview"}-${this.docSeq}-${id}`,
+      transform && state.linkDefs ? text + "\n\n" + state.linkDefs : text)
+      .selectable(!state.visual).on_link_click((url, cx) => this.openLink(url, cx));
+  }
+
+  cardButton(id, icon, label, t, action) {
+    return div().id(id).size(24).flex_none().rounded(4).flex().items_center().justify_center()
+      .cursor_pointer().hover((st) => st.bg(t.hover)).accessibility_label(label).tooltip(label)
+      .on_click((_e, cx) => { cx.stop_propagation(); action(cx); })
+      .child(svg(`mods/file-viewer/${icon}.svg`).size(13).flex_none());
+  }
+
+  renderCallout(callout, id, state, startLine, depth) {
+    const { t } = state;
+    const key = `${this.loadedKey}#${id}:${callout.type}`;
+    const collapsed = callout.foldable && (this.calloutFoldState.get(key) ?? callout.collapsed);
+    const color = t[CALLOUT_COLORS[callout.group]] ?? t.accent;
+    const header = h_flex().px(12).py(8).gap(8).items_center().text_color(color)
+      .child(svg(`mods/file-viewer/${callout.icon}.svg`).size(14).flex_none())
+      .child(div().flex_1().min_w(0).font_semibold().text_color(color).child(callout.title));
+    if (callout.foldable) header.child(this.cardButton(
+      "callout-fold-" + id, collapsed ? "chevron-right" : "chevron-down",
+      (collapsed ? "Expand " : "Collapse ") + callout.title, t,
+      (cx) => { this.calloutFoldState.set(key, !collapsed); cx.notify(); },
+    ));
+    const card = v_flex().id("callout-" + id).w_full().min_w(0).rounded(8)
+      .border_1().border_color(color + "38").bg(color + "14").child(header);
+    if (!collapsed && callout.body.trim()) {
+      const doc = parseMarkdownBlocks(callout.body, { frontmatter: false });
+      let line = startLine + 1 + doc.leading.split("\n").length - 1;
+      const children = doc.blocks.map((block, index) => {
+        const child = this.renderRichBlock(block, block.raw, id + "-" + index, state, line, depth + 1);
+        line += (block.raw + block.sep).split("\n").length - 1;
+        return child;
+      });
+      card.child(v_flex().w_full().min_w(0).px(12).pb(10).gap(8).children(children));
+    }
+    return card;
+  }
+
+  renderProperties(block, id, state) {
+    const { t } = state;
+    const key = `${this.loadedKey}#${id}`;
+    const collapsed = this.propertiesFoldState.has(key);
+    const card = v_flex().id("properties-" + id).w_full().min_w(0).rounded(8)
+      .bg(t.raised ?? t.surface).border_1().border_color(t.border)
+      .child(h_flex().px(12).py(4).gap(8).items_center().text_color(t.muted)
+        .child(div().flex_1().font_semibold().child("Properties"))
+        .child(this.cardButton("properties-fold-" + id, collapsed ? "chevron-right" : "chevron-down",
+          collapsed ? "Expand properties" : "Collapse properties", t, (cx) => {
+            if (collapsed) this.propertiesFoldState.delete(key); else this.propertiesFoldState.add(key);
+            cx.notify();
+          })));
+    if (collapsed) return card;
+    const rows = parseFrontmatterProperties(block.raw);
+    const body = v_flex().px(12).pb(8).gap(4).text_size(12);
+    if (rows === null) body.child(div().text_color(t.muted).child(toLF(block.raw).split("\n").slice(1, -1).join("\n") || "—"));
+    else if (!rows.length) body.child(div().text_color(t.muted).child("No properties"));
+    else for (const { key, values, isList } of rows) {
+      const chips = isList || key.toLowerCase() === "tags";
+      const value = div().flex().flex_wrap().min_w(0).flex_1().gap(4);
+      if (!values.length) value.child(div().text_color(t.dim).child("—"));
+      else for (const text of values) value.child(div().min_w(0)
+        .when(chips, (el) => el.px(8).py(2).rounded(10).bg(t.selected)).child(text || "''"));
+      body.child(h_flex().gap(10).items_start()
+        .child(div().w(104).flex_none().truncate().tooltip(key).text_color(t.muted).child(key))
+        .child(value));
+    }
+    return card.child(body);
+  }
+
+  renderMath(block, formula, id, { t }) {
+    const key = `${this.loadedKey}#${id}`;
+    const source = this.mathSourceOpen.has(key);
+    return h_flex().id("math-" + id).w_full().min_w(0).px(12).py(8).gap(8).items_start()
+      .rounded(8).bg(t.raised ?? t.surface).border_1().border_color(t.border)
+      .child(div().flex_1().min_w(0).text_size(source ? 12 : 15).child(source ? block.raw : formatMathUnicode(formula)))
+      .child(this.cardButton("math-source-" + id, "mode-source", source ? "Show formula" : "View math source", t, (cx) => {
+        if (source) this.mathSourceOpen.delete(key); else this.mathSourceOpen.add(key);
+        cx.notify();
+      }));
+  }
+
+  renderTaskList(lines, fences, id, state, startLine, depth) {
+    const { t, topIndex } = state;
+    const list = v_flex().w_full().min_w(0).gap(5);
+    let plainStart = 0;
+    const addPlain = (end) => {
+      if (end > plainStart) list.child(div().pl(23).w_full().min_w(0)
+        .child(this.markdownText(id + "-lines-" + plainStart, lines.slice(plainStart, end).join("\n"), state)));
+    };
+    for (const [idx, line] of lines.entries()) {
+      const task = !fences[idx] && TASK_LINE_RE.exec(line);
+      if (!task) continue;
+      addPlain(idx);
+      plainStart = idx + 1;
+      const status = TASK_STATES[task[2]];
+      const checked = task[2].toLowerCase() === "x";
+      const label = status?.[1] ?? (this.canEdit ? (checked ? "Mark task incomplete" : "Mark task complete")
+        : checked ? "Completed" : "Incomplete");
+      const box = div().id(`task-${id}-${idx}`).mt(2).size(15).flex_none().rounded(4).flex()
+        .items_center().justify_center().text_size(11).font_semibold().accessibility_label(label).tooltip(label)
+        .when(checked, (el) => el.bg(t.accent).text_color(t.accent_foreground)
+          .child(svg("mods/file-viewer/check.svg").size(10).flex_none()))
+        .when(!checked, (el) => el.bg(t.raised ?? t.surface).border_1().border_color(t.border))
+        .when(Boolean(status), (el) => el.text_color(t[status[2]] ?? t.muted).child(status[0]))
+        .when(!status && this.canEdit, (el) => el.cursor_pointer().hover((st) => st.border_color(t.accent))
+          .on_click((_e, cx) => { cx.stop_propagation(); this.toggleTaskCheckbox(topIndex, startLine + idx, cx, depth); }));
+      const indent = Math.min(8, task[1].match(/^[ \t]*/)[0].replaceAll("\t", "    ").length);
+      list.child(h_flex().w_full().min_w(0).pl(indent * 6).gap(8).items_start().child(box)
+        .child(div().flex_1().min_w(0).opacity(checked ? 0.56 : 1)
+          .child(this.markdownText(id + "-task-" + idx, task[4] || " ", state))));
+    }
+    addPlain(lines.length);
+    return list;
+  }
+
+  renderRichBlock(block, raw, id, state, startLine = 0, depth = 0) {
+    const { t, visual, fontFamily, cx, topIndex } = state;
+    if (!raw.trim()) return visual && this.canEdit
+      ? div().text_size(11).text_color(t.dim).child("Comment") : div().h(0);
+    if (block.kind === "quote") {
+      const callout = parseCalloutBlock(raw);
+      if (callout) return this.renderCallout(callout, id, state, startLine, depth);
+    }
+    if (block.kind === "code") {
+      const mermaid = extractMermaidSource(raw);
+      if (mermaid !== null) return this.renderMermaidCard(block, id, mermaid, t,
+        { visualEditable: visual && this.canEdit, editBlockIndex: topIndex, fontFamily }, cx);
+    }
+    if (block.kind === "frontmatter") return this.renderProperties(block, id, state);
+    if (block.kind === "math") return this.renderMath(block, extractDisplayMath(raw) ?? raw, id, state);
+    if (block.kind === "footnote") return visual && this.canEdit
+      ? div().text_size(11).text_color(t.dim).child("Footnote " + (/\[\^([^\]]+)\]/.exec(raw)?.[1] ?? "")) : div().h(0);
+    if (block.kind === "hr" && visual) return div().py(6).child(div().h(1).w_full().bg(t.border));
+    if (block.kind === "list") {
+      const lines = toLF(raw).split("\n"), fences = listFenceFlags(lines);
+      if (lines.some((line, index) => !fences[index] && TASK_LINE_RE.test(line))) {
+        return this.renderTaskList(lines, fences, id, state, startLine, depth);
+      }
+    }
+    return this.markdownText(id, raw, state, block.kind !== "code");
+  }
+
+  renderMarkdownRows(state) {
+    const presentation = this.markdownPresentation();
+    state = { ...state, ...presentation };
+    let offset = this.parsedDoc.leading.length;
+    const rows = this.parsedDoc.blocks.map((block, idx) => {
+      const raw = presentation.visible.slice(offset, offset + block.raw.length).replaceAll("\0", "");
+      offset += block.raw.length + block.sep.length;
+      if (state.visual && this.activeBlock === idx && this.blockEditor) {
+        return this.renderActiveBlock(block, idx, state.t, state.fontFamily, state.fontSize);
+      }
+      const editable = state.visual && this.canEdit;
+      return div().id("md-row-" + idx).w_full().min_w(0)
+        .when(editable, (el) => el.px(8).py(4).rounded(6).cursor_pointer()
+          .hover((st) => st.bg(state.t.hover + "66"))
+          .on_click((_e, cx) => { cx.stop_propagation(); this.activateBlock(idx, cx); }))
+        .child(this.renderRichBlock(block, raw, String(idx), { ...state, topIndex: idx }));
+    });
+    if (state.footnotes.size) {
+      rows.push(div().mt(10).pt(10).border_t_1().border_color(state.t.border).font_semibold().child("Footnotes"));
+      for (const [id, body] of state.footnotes) {
+        rows.push(h_flex().id(footnoteAnchor(id)).w_full().min_w(0).gap(8).items_start().px(8)
+          .child(div().flex_none().font_medium().text_color(state.t.muted).child(id))
+          .child(div().flex_1().min_w(0).child(this.markdownText(footnoteAnchor(id), body || " ", state))));
+      }
+    }
+    return rows;
+  }
+
+  render(cx) {
+    this.syncSpaceVisibility();
+    const bus = getBus();
+    this.syncOpenLinkRequest(bus);
+    const space = spaces().find((s) => s.active);
+    const requested = space ? bus.bySpace[space.id] ?? null : null;
+    const requestedKey = this.canonicalKey(requested);
+    if (!checking() && (space?.id ?? null) !== this.activeSpaceId) this.switchSpace(space?.id ?? null, requestedKey, cx);
+    if (!checking()) {
+      if (requestedKey !== this.loadedKey) {
+        if (this.dirty && this.loadedEntry) {
+          this.pendingSwitch = requested;
+        } else {
+          this.loadEntry(requested, cx);
+        }
+      } else {
+        if (this.pendingSwitch) this.pendingSwitch = null;
+        if (requestedKey !== null) {
+          // Same physical file reached through a different root/path split: no discard prompt.
+          const le = this.loadedEntry;
+          if (!this.dirty && le && (le.root !== requested.root || le.path !== requested.path)) {
+            this.loadedEntry = { ...requested };
+            this.publishLoaded(cx);
+          }
+          if (requested.seq && requested.seq !== this.loadedSeqStamp) {
+            // Clicking the open file again re-verifies it against disk and applies any new #heading anchor.
+            this.loadedSeqStamp = requested.seq;
+            if (requested.anchor) this.openAnchor(requested.anchor, cx);
+            if (!this.dirty) {
+              if (this.note) this.loadEntry(requested, cx, { bypassCache: true });
+              else this.refreshCleanBufferFromDisk(cx);
+            }
+          }
+        }
+      }
+    }
+
+    const t = theme();
+    const bare = props()?.bare === true;
+    const activeEntry = this.loadedEntry;
+    const filePath = activeEntry?.path ?? "";
+    const parts = filePath.split("/").filter(Boolean);
+    const fileName = parts.length ? parts[parts.length - 1] : "Viewer";
+    const dirHint = parts.length > 1 ? parts.slice(0, -1).join("/") : "";
+    const isMarkdown = MD_RE.test(filePath);
+    const s = settings();
+    const fontFamily = s?.font_family || s?.font;
+    const fontSize = s?.font_size || 14;
+
+    const modeIcon = (id, icon, active, tip, onClick) =>
+      div().id(id).size(22).flex_none().flex().items_center().justify_center().rounded(5).cursor_pointer()
+        .accessibility_label(tip)
+        .tooltip(tip)
+        .when(active, (el) => el.bg(t.selected).text_color(t.foreground))
+        .when(!active, (el) => el.text_color(t.muted).hover((st) => st.bg(t.hover).text_color(t.foreground)))
+        .on_click(onClick)
+        .child(svg(`mods/file-viewer/${icon}.svg`).size(13.5).flex_none());
+
+    const warnBanner = (this.confirmClose || this.pendingSwitch) && this.dirty;
+    const savedFlash = !this.dirty && this.note === "Saved";
+    const errorNote = this.note && this.note !== "Saved" ? this.note : null;
+
+    const fullPath = activeEntry ? joinPath(activeEntry.root, filePath, { windows: this.isWinEntry(activeEntry) }) : "";
+    const fileLabel = h_flex().min_w(0).gap(6).items_center()
+      .child(svg("mods/file-viewer/file.svg").size(14).flex_none().text_color(t.muted))
+      .when(this.dirty, (el) => el.child(div().size(6).flex_none().rounded(3).bg(t.accent)))
+      .child(div().font_medium().truncate().max_w(220).child(fileName));
+    if (filePath) fileLabel.id("viewer-reveal-file").h(24).px(6).rounded(5).cursor_pointer()
+      .hover((st) => st.bg(t.hover)).tooltip("Reveal in Files — " + fullPath)
+      .accessibility_label("Reveal " + fileName + " in Files")
+      .on_click((_e, cx) => this.revealCurrentFile(cx));
+
+    return v_flex().id("file-viewer").size_full().min_h(0).overflow_hidden().text_color(t.foreground).text_size(13)
+      .on_size_change(({ width }, cx) => { if (width !== this.viewerWidth) { this.viewerWidth = width; cx.notify(); } })
+      .when(!bare, (el) => el.rounded(10).bg(t.background).border_1().border_color(t.border))
+      .on_key_down((e, cx) => {
+        if (e.keystroke === "ctrl-s" || e.keystroke === "cmd-s") this.save(cx);
+      })
+      .child(
+        h_flex().h(bare ? 32 : 40).flex_none().px(12).gap(6).items_center()
+          .when(bare, (el) => el.text_size(12.5))
+          .child(fileLabel)
+          .when(Boolean(dirHint), (el) => el.child(div().flex_1().min_w(0).truncate().text_size(11.5).text_color(t.dim).child(dirHint)))
+          .when(!dirHint, (el) => el.child(div().flex_1()))
+          .when(Boolean(errorNote), (el) => el.child(div().flex_none().text_size(11.5).text_color(t.ansi1).child(errorNote)))
+          .when(Boolean(errorNote) && Boolean(this.loadedEntry), (el) =>
+            el.child(
+              div().id("viewer-reload-disk").size(24).flex_none().rounded(5).flex().items_center().justify_center().cursor_pointer()
+                .accessibility_label("Reload from disk")
+                .tooltip("Reload from disk (discards unsaved changes)")
+                .text_color(t.ansi1).hover((st) => st.bg(t.hover).text_color(t.foreground))
+                .on_click((_e, cx) => this.loadEntry(this.loadedEntry, cx, { bypassCache: true }))
+                .child(svg("mods/file-viewer/discard.svg").size(13.5).flex_none())
+            )
+          )
+          .when(Boolean(filePath) && isMarkdown, (el) =>
+            el.child(
+              h_flex().gap(2).p(2).rounded(7).bg(t.raised).flex_none()
+                .child(modeIcon("viewer-mode-preview", "mode-preview", this.viewMode === "preview", "Preview (Read)", (_e, cx) => {
+                  this.commitActiveBlock();
+                  this.sourceEditor?.blur();
+                  this.viewMode = "preview";
+                  cx.notify();
+                }))
+                .when(this.canEdit, (seg) =>
+                  seg.child(modeIcon("viewer-edit-visual", "mode-visual", this.viewMode === "edit" && this.editStyle === "visual", "Visual Edit (Live Preview)", (_e, cx) => {
+                    this.enterEditMode("visual", cx);
+                  }))
+                )
+                .child(modeIcon("viewer-edit-source", "mode-source", this.viewMode === "edit" && (this.editStyle === "source" || !this.canEdit), this.canEdit ? "Source Edit (Raw Markdown)" : "View Markdown Source", (_e, cx) => {
+                  this.enterEditMode("source", cx);
+                }))
+            )
+          )
+          .when(Boolean(filePath) && isMarkdown, (el) =>
+            el.child(
+              div().id("viewer-outline-toggle").size(24).flex_none().rounded(5).flex().items_center().justify_center().cursor_pointer()
+                .accessibility_label("Toggle outline")
+                .tooltip(this.outlineOpen ? "Hide outline" : "Show outline")
+                .when(this.outlineOpen, (b) => b.bg(t.selected).text_color(t.foreground))
+                .when(!this.outlineOpen, (b) => b.text_color(t.muted).hover((st) => st.bg(t.hover).text_color(t.foreground)))
+                .on_click((_e, cx) => this.toggleOutline(cx))
+                .child(svg("mods/file-viewer/outline.svg").size(14).flex_none())
+            )
+          )
+          .when(Boolean(filePath) && !isMarkdown && Boolean(this.sourceEditor), (el) =>
+            el.child(
+              div().id("viewer-wrap").size(24).flex_none().rounded(5).flex().items_center().justify_center().cursor_pointer()
+                .accessibility_label("Toggle word wrap")
+                .tooltip(this.softWrap ? "Word wrap: On" : "Word wrap: Off")
+                .when(this.softWrap, (b) => b.bg(t.selected).text_color(t.foreground))
+                .when(!this.softWrap, (b) => b.text_color(t.muted).hover((st) => st.bg(t.hover).text_color(t.foreground)))
+                .on_click((_e, cx) => {
+                  this.softWrap = !this.softWrap;
+                  this.sourceEditor?.set_soft_wrap(this.softWrap);
+                  cx.notify();
+                })
+                .child(svg("mods/file-viewer/wrap-text.svg").size(14).flex_none())
+            )
+          )
+          .when(Boolean(filePath) && this.canEdit, (el) =>
+            el.child(
+              div().id("viewer-save").size(24).flex_none().rounded(5).flex().items_center().justify_center().cursor_pointer()
+                .accessibility_label("Save file")
+                .tooltip(this.dirty ? "Save changes (Ctrl+S)" : savedFlash ? "Saved" : "Save (Ctrl+S)")
+                .when(this.dirty, (b) => b.bg(t.accent).text_color(t.accent_foreground))
+                .when(!this.dirty && savedFlash, (b) => b.text_color(t.ansi2).hover((st) => st.bg(t.hover)))
+                .when(!this.dirty && !savedFlash, (b) => b.text_color(t.dim).hover((st) => st.bg(t.hover).text_color(t.muted)))
+                .on_click((_e, cx) => this.save(cx))
+                .child(svg(`mods/file-viewer/${savedFlash ? "check" : "save"}.svg`).size(14).flex_none())
+            )
+          )
+          .child(
+            div().id("viewer-close").size(24).flex_none().rounded(5).flex().items_center().justify_center().cursor_pointer()
+              .accessibility_label("Close viewer")
+              .tooltip("Close viewer")
+              .text_color(t.muted).hover((st) => st.bg(t.hover).text_color(t.foreground))
+              .on_click((_e, cx) => this.closeViewer(false, cx))
+              .child(svg("mods/file-viewer/close.svg").size(13))
+          )
+      )
+      .child(div().h(1).w_full().flex_none().bg(t.border))
+      .when(Boolean(warnBanner), (el) =>
+        el.child(
+          h_flex().h(34).flex_none().px(12).gap(6).items_center().bg(t.raised).text_size(12)
+            .child(div().flex_1().truncate().text_color(t.blocked).child(`Unsaved changes in ${fileName}`))
+            .child(
+              div().id("viewer-warn-save").size(24).flex_none().rounded(5).flex().items_center().justify_center().bg(t.accent).text_color(t.accent_foreground).cursor_pointer()
+                .accessibility_label(this.confirmClose ? "Save and close" : "Save and open")
+                .tooltip(this.confirmClose ? "Save & Close" : "Save & Open")
+                .on_click((_e, cx) => {
+                  if (this.confirmClose) this.save(cx, (cx, sid, _live, key) => this.closeViewer(true, cx, sid, key));
+                  else if (this.pendingSwitch) {
+                    // Read the target at completion: it may have moved from B to C while saving.
+                    this.save(cx, (cx, _sid, live) => {
+                      if (!live) return;
+                      const latestTarget = this.pendingSwitch;
+                      if (!latestTarget) return;
+                      this.pendingSwitch = null;
+                      this.loadEntry(latestTarget, cx);
+                    });
+                  }
+                })
+                .child(svg("mods/file-viewer/save.svg").size(13.5).flex_none())
+            )
+            .child(
+              div().id("viewer-warn-discard").size(24).flex_none().rounded(5).flex().items_center().justify_center().bg(t.hover).text_color(t.ansi1).cursor_pointer()
+                .accessibility_label("Discard unsaved changes")
+                .tooltip("Discard changes")
+                .on_click((_e, cx) => {
+                  if (this.confirmClose) this.closeViewer(true, cx);
+                  else {
+                    const target = this.pendingSwitch;
+                    this.dirty = false;
+                    this.pendingSwitch = null;
+                    this.loadEntry(target, cx);
+                  }
+                })
+                .child(svg("mods/file-viewer/discard.svg").size(13.5).flex_none())
+            )
+            .child(
+              div().id("viewer-warn-stay").size(24).flex_none().rounded(5).flex().items_center().justify_center().text_color(t.muted).hover((st) => st.bg(t.hover).text_color(t.foreground)).cursor_pointer()
+                .accessibility_label("Cancel and stay on current file")
+                .tooltip("Stay here")
+                .on_click((_e, cx) => {
+                  this.confirmClose = false;
+                  if (this.pendingSwitch && this.loadedSpaceId && this.loadedEntry) {
+                    const dismissedSeq = Number(this.pendingSwitch.seq) || 0;
+                    if (this.pendingSwitch.linkId || dismissedSeq) {
+                      this.markSpaceLinkConsumed(this.loadedSpaceId, this.pendingSwitch);
+                    }
+                    bus.bySpace[this.loadedSpaceId] = { ...this.loadedEntry, seq: Math.max(nextBusSeq(bus), dismissedSeq + 1) };
+                    this.persistBySpace();
+                    this.pendingSwitch = null;
+                    bus.wakeFiles?.();
+                  }
+                  cx.notify();
+                })
+                .child(svg("mods/file-viewer/close.svg").size(12.5).flex_none())
+            )
+        ).child(div().h(1).w_full().flex_none().bg(t.border))
+      )
+      .when(!filePath, (el) =>
+        el.child(v_flex().flex_1().items_center().justify_center().p(16).text_size(12.5).text_color(t.dim).child("Select a file in Files to view it here"))
+      )
+      .when(Boolean(filePath) && (this.loading || Boolean(this.fileError)), (el) =>
+        el.child(div().px(20).py(16).text_size(12.5).text_color(t.dim).child(this.fileError || "Loading file…"))
+      )
+      .when(Boolean(filePath) && !this.loading && !this.fileError && isMarkdown, (el) => {
+        let mainPane = null;
+        if (this.viewMode === "preview") {
+          mainPane = v_flex().id("viewer-md-scroll").flex_1().min_w(0).min_h(0).overflow_y_scrollbar().pl(22).pr(18).py(16).gap(10)
+            .when(Boolean(this.previewScroll), (sc) => sc.track_scroll(this.previewScroll))
+            // One direct child per Markdown block so `#heading` links can scroll to a block index.
+            .children(this.renderMarkdownRows({ t, fontFamily, fontSize, cx, visual: false }));
+        } else if (this.viewMode === "edit" && this.editStyle === "visual") {
+          mainPane = v_flex().id("viewer-visual-wrap").flex_1().min_w(0).min_h(0)
+            .when(this.canEdit, (bar) => bar.child(this.renderToolbar(t)).child(div().h(1).w_full().flex_none().bg(t.border)))
+            .child(
+              v_flex().id("viewer-visual-scroll").flex_1().min_h(0).overflow_y_scrollbar().pl(16).pr(12).py(16).gap(4)
+                .when(Boolean(this.visualScroll), (sc) => sc.track_scroll(this.visualScroll))
+                .on_click((_e, cx) => {
+                  if (this.activeBlock !== null) {
+                    this.commitActiveBlock();
+                    cx.notify();
+                  }
+                })
+                .children(this.renderMarkdownRows({ t, fontFamily, fontSize, cx, visual: true }))
+                .when(this.canEdit, (area) =>
+                  area.child(
+                    h_flex().id("viewer-visual-append").w_full().h(34).px(8).mt(4).gap(6).rounded(6).items_center().text_size(12).text_color(t.dim).cursor_pointer()
+                      .hover((st) => st.bg(t.hover + "55").text_color(t.muted))
+                      .accessibility_label("Add new block")
+                      .on_click((_e, cx) => { cx.stop_propagation(); this.appendAndEditBlock("", cx); })
+                      .child(svg("mods/file-viewer/plus.svg").size(13).flex_none())
+                      .child("Add block")
+                  )
+                )
+            );
+        } else if (this.sourceEditor) {
+          mainPane = v_flex().id("viewer-source-wrap").flex_1().min_w(0).min_h(0)
+            .when(this.canEdit, (bar) => bar.child(this.renderToolbar(t)).child(div().h(1).w_full().flex_none().bg(t.border)))
+            .child(
+              fontFamily
+                ? Editor.new(this.sourceEditor).font_family(String(fontFamily)).text_size(Number(fontSize)).flex_1().min_h(0)
+                : Editor.new(this.sourceEditor).text_size(Number(fontSize)).flex_1().min_h(0)
+            );
+        }
+        const resizeHandle = div().id("outline-resize-handle").w(5).h_full().flex_none().flex().justify_center().cursor_col_resize()
+          .tooltip("Drag to resize outline (double-click to reset)")
+          .on_mouse_down("left", (e, cx) => {
+            cx.stop_propagation();
+            if (e.click_count >= 2) {
+              this.outlineWidth = 232;
+              this.outlineDrag = null;
+              try { localStorage.setItem("outlineWidth", "232"); } catch {}
+              cx.notify();
+              return;
+            }
+            this.outlineDrag = { startX: e.position.x, startWidth: this.clampOutlineWidth(this.outlineWidth) };
+            cx.notify();
+          })
+          .on_window_mouse_move((e, cx) => {
+            if (!this.outlineDrag) return;
+            const next = this.clampOutlineWidth(this.outlineDrag.startWidth + (this.outlineDrag.startX - e.position.x));
+            if (next !== this.outlineWidth) {
+              this.outlineWidth = next;
+              cx.notify();
+            }
+          })
+          .on_window_mouse_up("left", (_e, cx) => {
+            if (!this.outlineDrag) return;
+            this.outlineDrag = null;
+            try { localStorage.setItem("outlineWidth", String(this.outlineWidth)); } catch {}
+            cx.notify();
+          })
+          .child(
+            div().w(this.outlineDrag ? 2 : 1).h_full()
+              .bg(this.outlineDrag ? t.accent : t.border)
+              .hover((s) => s.bg(t.accent))
+          );
+        // h_flex() centers its children on the cross axis; without items_stretch() the main pane
+        // shrinks to its content height and floats mid-viewer (toolbar + one-line editor).
+        return el.child(
+          h_flex().id("viewer-body-row").flex_1().min_w(0).min_h(0).items_stretch().overflow_hidden()
+            .when(Boolean(mainPane), (row) => row.child(mainPane))
+            .when(this.outlineOpen, (row) => row.child(resizeHandle).child(this.renderOutlinePane(t, cx)))
+        );
+      })
+      .when(Boolean(filePath) && !this.loading && !this.fileError && !isMarkdown && Boolean(this.sourceEditor), (el) =>
+        el.child(
+          v_flex().id("viewer-source-wrap").flex_1().min_h(0)
+            .child(
+              fontFamily
+                ? Editor.new(this.sourceEditor).font_family(String(fontFamily)).text_size(Number(fontSize)).flex_1().min_h(0)
+                : Editor.new(this.sourceEditor).text_size(Number(fontSize)).flex_1().min_h(0)
+            )
+        )
+      );
+  }
+}
