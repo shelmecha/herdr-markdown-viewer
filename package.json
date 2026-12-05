@@ -5,6 +5,9 @@
   "type": "module",
   "description": "Side-by-side Markdown & code viewer with Preview, Obsidian-style Visual Live Preview, and Source edit modes for Herdr Desktop",
   "license": "MIT",
+  "engines": {
+    "node": ">=24"
+  },
   "scripts": {
     "test": "node --test --test-isolation=none tests/*.test.mjs"
   }

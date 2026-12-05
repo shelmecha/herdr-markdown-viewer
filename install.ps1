@@ -180,14 +180,18 @@ try {
       if ($Stage -and (Test-Path -LiteralPath $Stage)) {
         Remove-Item -LiteralPath $Stage -Recurse -Force -ErrorAction SilentlyContinue
       }
+      $RestoreFailed = $false
       if ($TouchedDst[$Mod]) {
         if ($HadExisting[$Mod] -and $Backup -and (Test-Path -LiteralPath $Backup)) {
-          try { Sync-ModInPlace -FromDir $Backup -ToDir $Dst } catch {}
+          try { Sync-ModInPlace -FromDir $Backup -ToDir $Dst } catch {
+            $RestoreFailed = $true
+            Write-Warning "Could not restore the previous $Mod. Your previous copy is kept at: $Backup"
+          }
         } elseif (-not $HadExisting[$Mod] -and (Test-Path -LiteralPath $Dst)) {
           Remove-Item -LiteralPath $Dst -Recurse -Force -ErrorAction SilentlyContinue
         }
       }
-      if ($Backup -and (Test-Path -LiteralPath $Backup)) {
+      if (-not $RestoreFailed -and $Backup -and (Test-Path -LiteralPath $Backup)) {
         Remove-Item -LiteralPath $Backup -Recurse -Force -ErrorAction SilentlyContinue
       }
     }
