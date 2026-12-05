@@ -357,6 +357,20 @@ export default class FileViewer extends View {
     });
   }
 
+  copyCurrentPath(fullPath, cx) {
+    if (!fullPath) return;
+    cx.write_to_clipboard(fullPath);
+    this.pathCopied = true;
+    const stamp = (this.pathCopiedStamp = (this.pathCopiedStamp || 0) + 1);
+    cx.notify();
+    cx.spawn(async (acx) => {
+      await acx.sleep(1400);
+      if (this.pathCopiedStamp !== stamp) return;
+      this.pathCopied = false;
+      acx.notify();
+    });
+  }
+
   startDiskWatchBridge(cx) {
     const bus = getBus();
     let pendingPaths = null;
@@ -1969,7 +1983,19 @@ export default class FileViewer extends View {
         h_flex().h(bare ? 32 : 40).flex_none().px(12).gap(6).items_center()
           .when(bare, (el) => el.text_size(12.5))
           .child(fileLabel)
-          .when(Boolean(dirHint), (el) => el.child(div().flex_1().min_w(0).truncate().text_size(11.5).text_color(t.dim).child(dirHint)))
+          .when(Boolean(dirHint), (el) => el.child(
+            h_flex().flex_1().min_w(0).items_center()
+              .child(
+                div().id("viewer-copy-path").min_w(0).truncate().h(22).px(6).rounded(5).flex().items_center().cursor_pointer()
+                  .text_size(11.5)
+                  .accessibility_label("Copy file path")
+                  .tooltip("Click to copy path — " + fullPath)
+                  .when(this.pathCopied, (d) => d.bg(t.selected).text_color(t.foreground))
+                  .when(!this.pathCopied, (d) => d.text_color(t.dim).hover((st) => st.bg(t.hover).text_color(t.foreground)))
+                  .on_click((_e, cx) => this.copyCurrentPath(fullPath, cx))
+                  .child(this.pathCopied ? "Copied path" : dirHint)
+              )
+          ))
           .when(!dirHint, (el) => el.child(div().flex_1()))
           .when(Boolean(errorNote), (el) => el.child(div().flex_none().text_size(11.5).text_color(t.ansi1).child(errorNote)))
           .when(Boolean(errorNote) && Boolean(this.loadedEntry), (el) =>
