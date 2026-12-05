@@ -1968,7 +1968,7 @@ export default class FileViewer extends View {
       .child(svg("mods/file-viewer/file.svg").size(14).flex_none().text_color(t.muted))
       .when(this.dirty, (el) => el.child(div().size(6).flex_none().rounded(3).bg(t.accent)))
       .child(div().font_medium().truncate().max_w(220).child(fileName))
-      .when(this.pathCopied, (el) => el.child(div().flex_none().text_size(11.5).text_color(t.dim).child("Copied path")));
+      .when(this.pathCopied, (el) => el.child(div().flex_none().ml(6).mr(4).text_size(11.5).text_color(t.dim).child("Copied path")));
     if (filePath) fileLabel.id("viewer-copy-file").h(24).px(6).rounded(5).cursor_pointer()
       .hover((st) => st.bg(t.hover)).tooltip("Click to copy path — " + fullPath)
       .accessibility_label("Copy path of " + fileName)
