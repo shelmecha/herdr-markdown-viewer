@@ -1967,11 +1967,12 @@ export default class FileViewer extends View {
     const fileLabel = h_flex().min_w(0).gap(6).items_center()
       .child(svg("mods/file-viewer/file.svg").size(14).flex_none().text_color(t.muted))
       .when(this.dirty, (el) => el.child(div().size(6).flex_none().rounded(3).bg(t.accent)))
-      .child(div().font_medium().truncate().max_w(220).child(fileName));
-    if (filePath) fileLabel.id("viewer-reveal-file").h(24).px(6).rounded(5).cursor_pointer()
-      .hover((st) => st.bg(t.hover)).tooltip("Reveal in Files — " + fullPath)
-      .accessibility_label("Reveal " + fileName + " in Files")
-      .on_click((_e, cx) => this.revealCurrentFile(cx));
+      .child(div().font_medium().truncate().max_w(220).child(this.pathCopied ? "Copied path" : fileName));
+    if (filePath) fileLabel.id("viewer-copy-file").h(24).px(6).rounded(5).cursor_pointer()
+      .when(this.pathCopied, (el) => el.bg(t.selected))
+      .hover((st) => st.bg(t.hover)).tooltip("Click to copy path — " + fullPath)
+      .accessibility_label("Copy path of " + fileName)
+      .on_click((_e, cx) => this.copyCurrentPath(fullPath, cx));
 
     return v_flex().id("file-viewer").size_full().min_h(0).overflow_hidden().text_color(t.foreground).text_size(13)
       .on_size_change(({ width }, cx) => { if (width !== this.viewerWidth) { this.viewerWidth = width; cx.notify(); } })
@@ -1993,7 +1994,7 @@ export default class FileViewer extends View {
                   .when(this.pathCopied, (d) => d.bg(t.selected).text_color(t.foreground))
                   .when(!this.pathCopied, (d) => d.text_color(t.dim).hover((st) => st.bg(t.hover).text_color(t.foreground)))
                   .on_click((_e, cx) => this.copyCurrentPath(fullPath, cx))
-                  .child(this.pathCopied ? "Copied path" : dirHint)
+                  .child(dirHint)
               )
           ))
           .when(!dirHint, (el) => el.child(div().flex_1()))
