@@ -22,7 +22,7 @@ A sheet layout and two-mod pair (`files-editor` + `file-viewer`) that keeps the 
 - **Live disk reload:** The local Files tree watcher invalidates cached entries and notifies `file-viewer` when a file under the current tree root changes on disk. Reload pauses while local edits are unsaved.
 - **Per-space memory:** Switching spaces hides `#viewer` if the target space has no open file and restores it when returning.
 - **Space-Pinned Favorites:** Hover any tree row to star or unstar it. The `+` menu pins the current folder and can pick external files and folders locally. Click a favorite folder to expand it inline. Its **Open as Files root** button makes the main tree follow that folder across tab and terminal folder changes in the Space. The header reset button returns the tree to the terminal folder.
-- **Favorite persistence:** The `favorites.v1` store keeps pins, section collapse, and inline folder expansion per Space. Recreating a Space in the same folder on the same machine restores its pins.
+- **Favorite persistence:** The `favorites.v1` store keeps pins, section collapse, and inline folder expansion per Space. Recreating a Space in the same folder on the same machine restores its pins. A Space whose folder is the OS home folder has no shared folder key, so its pins do not come back in a recreated Space.
 - **Zero header layout shift (`Δx = 0px`):** Switching between `Preview`, `Visual`, and `Source` keeps all header icons fixed in place.
 
 ## Built from

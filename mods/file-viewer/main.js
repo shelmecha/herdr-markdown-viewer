@@ -886,7 +886,10 @@ export default class FileViewer extends View {
     this.diskText = rawText;
     const lf = toLF(rawText);
     const truncated = lf.length > 400000;
-    this.workingText = truncated ? lf.slice(0, 400000) + "\n… (file truncated)" : lf;
+    // Lengths are UTF-16 units. Do not cut between the two halves of a surrogate pair (an emoji).
+    const lastUnit = lf.charCodeAt(399999);
+    const cut = lastUnit >= 0xd800 && lastUnit <= 0xdbff ? 399999 : 400000;
+    this.workingText = truncated ? lf.slice(0, cut) + "\n… (file truncated)" : lf;
     this.canEdit = !this.loadedEntry?.on && !truncated;
     this.parsedDoc = parseMarkdownBlocks(this.workingText);
     this.dirty = false;

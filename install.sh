@@ -1,7 +1,8 @@
 #!/bin/sh
 set -eu
 
-HERDR_HOME="${HERDR_APP_HOME:-$HOME/.config/herdr-app}"
+# The same order as Herdr: HERDR_APP_HOME, then XDG_CONFIG_HOME/herdr-app, then ~/.config/herdr-app. An empty value counts as not set.
+HERDR_HOME="${HERDR_APP_HOME:-${XDG_CONFIG_HOME:-$HOME/.config}/herdr-app}"
 REPO_ROOT="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
 MODS_SRC="$REPO_ROOT/mods"
 MODS_DEST="$HERDR_HOME/mods"
@@ -140,6 +141,9 @@ if [ "${1:-}" = "--with-layout" ]; then
         console.log("Skipped layout (already exists with file-viewer link_handler at " + p + ")");
       }
     ' "$LAYOUT_DST" "$TMP_LAYOUT" || { rm -f "$TMP_LAYOUT" 2>/dev/null || true; echo "Skipped layout (already exists at $LAYOUT_DST)"; }
+  else
+    echo "Skipped layout (already exists at $LAYOUT_DST). Node.js was not found, so the layout was not checked."
+    echo "For links from the terminal to open in the viewer, \"link_handlers\" in that file must list \"file-viewer\". Add it, or run this installer again with Node.js on PATH."
   fi
 fi
 

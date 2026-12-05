@@ -61,6 +61,8 @@ Then switch to `"Herdr (Markdown Viewer)"` in **Settings → Look** (or press `C
 
 To update, pull the repo and run the installer again. It replaces the installed `file-viewer` and `files-editor` folders, so keep your own changes in a copy of the repo and not in the installed folders.
 
+The installer uses the same home folder as Herdr: `HERDR_APP_HOME` when it is set, then `XDG_CONFIG_HOME/herdr-app`, then `~/.config/herdr-app`.
+
 ## Three modes
 
 One capsule of three icons in the viewer header switches the mode. The icons never move when you switch (`Δx = 0px`).
@@ -77,7 +79,7 @@ One capsule of three icons in the viewer header switches the mode. The icons nev
 |---|---|
 | **Persistent file tree** | Click a file and it opens beside the tree instead of replacing your folder list. Hovered files prefetch into an in-memory cache, so the click responds at once. |
 | **`Ctrl+Click` from the terminal** | `Ctrl+Click` (`Cmd+Click` on macOS) any `.md`, `.markdown`, or `.mdx` path or OSC 8 `file://` link in a terminal to open it in the viewer. Other file types stay on your default editor. |
-| **Space-pinned favorites** | Hover a file or folder and click its star to pin it above the tree. Favorites stay with the Space and come back when you recreate the Space in the same folder. |
+| **Space-pinned favorites** | Hover a file or folder and click its star to pin it above the tree. Favorites stay with the Space and come back when you recreate the Space in the same folder (not for a Space whose folder is your home folder). |
 | **Mermaid diagrams** | Fenced `mermaid` blocks render as theme-matched vector cards in Preview and Visual, with `1:1` / `Fit` zoom and a `</>` source toggle. |
 | **Outline sidebar** | A collapsible, searchable heading outline. Click a heading to jump to it, and drag the divider to resize the pane. |
 | **Extended Markdown** | Callouts, footnotes, wikilinks, and frontmatter render in the viewer. |
@@ -92,7 +94,7 @@ One capsule of three icons in the viewer header switches the mode. The icons nev
 - **Terminal links (`mods/file-viewer/link.js`):** Paths can carry `:line` and `#L10-L20` suffixes, start with `~/`, or come from remote SSH spaces.
 - **Favorites (`mods/files-editor/favorites.js`):** Use `+` to pin the current folder or to pick external files and folders on your local machine. Click a pinned folder to expand it inline, or use **Open as Files root** to keep the main tree on that folder until you reset it. Favorites stay with the Space across tab and terminal folder changes.
 - **Mermaid (`mods/file-viewer/mermaid.js`):** Both ` ```mermaid ` and ` ~~~mermaid ` fences work. Supported diagrams are `flowchart`, `sequenceDiagram`, `stateDiagram-v2`, `classDiagram`, `erDiagram`, and `xychart-beta`. In Visual mode you can edit a diagram inline, and the card falls back to its source while you type.
-- **Large files:** A file longer than 400,000 characters opens truncated and read-only. A Windows line ending (CRLF) counts as one character.
+- **Large files:** A file longer than 400,000 characters opens truncated and read-only. A Windows line ending (CRLF) counts as one character, and an emoji or other character outside the basic Unicode plane counts as two.
 - **File tree (`mods/files-editor`):** A hover of `40ms` starts the prefetch. Files reach the viewer over a direct in-memory bus, so a click causes no full-window re-render.
 
 The layout, the two mods, and the things to watch out for are in [RECIPE.md](RECIPE.md).
