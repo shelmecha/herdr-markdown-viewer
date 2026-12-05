@@ -4,6 +4,8 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
+# Make a relative -HerdrAppHome absolute (from the current PowerShell folder).
+$HerdrAppHome = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($HerdrAppHome)
 $RepoRoot = (Resolve-Path -LiteralPath (Split-Path -Parent $MyInvocation.MyCommand.Path)).Path
 $ModsSrcRoot = Join-Path $RepoRoot "mods"
 $ModsDest = Join-Path $HerdrAppHome "mods"

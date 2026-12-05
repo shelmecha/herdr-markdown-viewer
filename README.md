@@ -47,6 +47,8 @@ cd herdr-markdown-viewer
 ./install.ps1 -WithLayout
 ```
 
+If Windows says that running scripts is disabled, use `powershell -ExecutionPolicy Bypass -File .\install.ps1 -WithLayout`.
+
 **macOS / Linux**
 
 ```sh
@@ -90,7 +92,7 @@ One capsule of three icons in the viewer header switches the mode. The icons nev
 - **Terminal links (`mods/file-viewer/link.js`):** Paths can carry `:line` and `#L10-L20` suffixes, start with `~/`, or come from remote SSH spaces.
 - **Favorites (`mods/files-editor/favorites.js`):** Use `+` to pin the current folder or to pick external files and folders on your local machine. Click a pinned folder to expand it inline, or use **Open as Files root** to keep the main tree on that folder until you reset it. Favorites stay with the Space across tab and terminal folder changes.
 - **Mermaid (`mods/file-viewer/mermaid.js`):** Both ` ```mermaid ` and ` ~~~mermaid ` fences work. Supported diagrams are `flowchart`, `sequenceDiagram`, `stateDiagram-v2`, `classDiagram`, `erDiagram`, and `xychart-beta`. In Visual mode you can edit a diagram inline, and the card falls back to its source while you type.
-- **Large files:** A file longer than 400,000 characters opens truncated and read-only.
+- **Large files:** A file longer than 400,000 characters opens truncated and read-only. A Windows line ending (CRLF) counts as one character.
 - **File tree (`mods/files-editor`):** A hover of `40ms` starts the prefetch. Files reach the viewer over a direct in-memory bus, so a click causes no full-window re-render.
 
 The layout, the two mods, and the things to watch out for are in [RECIPE.md](RECIPE.md).
@@ -99,7 +101,7 @@ The layout, the two mods, and the things to watch out for are in [RECIPE.md](REC
 
 ## Development
 
-The tests need Node.js 24 or later.
+Use Node.js 24 or later.
 
 ```sh
 npm test

@@ -1,4 +1,7 @@
 // Fast persistent file tree with hover prefetch and direct VM bus to file-viewer.
+// Adapted from the default `files` mod of Herdr Desktop (https://github.com/herdrdev/herdr-app,
+// defaults/mods/files/main.js), which is licensed under the Apache License 2.0.
+// This file was changed from the original. See THIRD-PARTY-NOTICES.md in the repository.
 import { View, div, svg } from "gpui-kit";
 import { v_flex, h_flex, Popover, ScrollHandle } from "gpui-base";
 import { spaces, panes, focused, checking, exec, readTextFile, watchFolder, pickFiles, pickFolder, theme, settings, window, props, layout, run, home, shared } from "herdr";
