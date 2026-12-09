@@ -389,29 +389,87 @@ export function cleanRawLinkPath(raw, { cwd = "", homeDir = "", on = null, windo
 }
 
 // Parse the argument of `file-viewer.open:<arg>` into `{ root, path, anchor? }` (or null).
-// Strips `#fragment`, `?query`, and `:line[:col]` / `:a-b` / `(line,col)` suffixes; resolves `~`, `$HOME`, `..`.
-export function parseOpenCommandArg(rawArg, { fallbackRoot = "", homeDir = "", on = null, windows = false } = {}) {
+// Strips trailing `#fragment`, `?query`, and `:line[:col]` / `:a-b` / `(line,col)` suffixes while
+// preserving literal `#` / `?` in parent directories and filenames (e.g. `notes#draft.md`,
+// POSIX `notes?draft.md`). Pass `literal: true` to resolve `~` / `$HOME` / `..` without stripping suffixes.
+export function parseOpenCommandArg(rawArg, { fallbackRoot = "", homeDir = "", on = null, windows = false, literal = false } = {}) {
   if (typeof rawArg !== "string") return null;
   const raw = rawArg.trim();
   if (!raw) return null;
-  const anchor = extractMarkdownHeadingAnchor(raw);
-  let s = raw.replace(/#.*$/, "").replace(/\?[^/\\]*$/, "").trim();
-  const suffix = /(?::\d+(?::\d+|-\d+)?|\(\d+(?:,\d+)?\))$/.exec(s);
-  // A drive colon at index 1 (`D:/...`, `D:`) is never a `:line` suffix.
-  if (suffix && suffix.index > 1) s = s.slice(0, suffix.index);
-  if (!s) return null;
 
-  if (s === "~" || s.startsWith("~/") || s.startsWith("~\\") || s.startsWith("$HOME/") || s.startsWith("${HOME}/")) {
-    if (on || !homeDir) return null;
-    const baseHome = trimPathSlash(homeDir, { windows: windows || null });
-    if (!baseHome) return null;
-    const rest = s.startsWith("${HOME}") ? s.slice(7) : s.startsWith("$HOME") ? s.slice(5) : s.slice(1);
-    s = rest ? `${baseHome}${/^[\\/]/.test(rest) ? "" : "/"}${rest.replace(/\\/g, "/")}` : baseHome;
+  const winHint = Boolean(windows) || (!on && (isWinStart(raw) || isWinStart(String(fallbackRoot))));
+  let anchor = null;
+  let s = raw;
+
+  if (/^file:/i.test(raw)) {
+    if (literal) return null;
+    if (on && !windows && (/^file:(?:\/\/\/?)?[a-zA-Z]:/i.test(raw) || /^file:\/\/(?!localhost(?:\/|$))[^/]+/i.test(raw))) {
+      return null;
+    }
+    anchor = extractMarkdownHeadingAnchor(raw);
+    const decoded = fileUrlToPath(raw, { windows: on ? Boolean(windows) : (winHint || null) });
+    if (!decoded) return null;
+    s = decoded.replace(/(\.(?:md|markdown|mdx))(?::\d+(?::\d+|-\d+)?|\(\d+(?:,\d+)?\))$/i, "$1");
+  } else if (literal) {
+    const lastSep = Math.max(raw.lastIndexOf("/"), winHint ? raw.lastIndexOf("\\") : -1);
+    const basePart = lastSep >= 0 ? raw.slice(lastSep + 1) : raw;
+    if (!basePart) return null;
+    const checkBase = lastSep < 0 && DRIVE_RE.test(basePart) ? basePart.slice(2) : basePart;
+    if (winHint && /[?:]/.test(checkBase)) return null;
+  } else {
+    const mdRe = winHint
+      ? /^((?:.*[\\/])?[^\\/]*?\.(?:md|markdown|mdx))((?::\d+(?::\d+|-\d+)?|\(\d+(?:,\d+)?\))?(?:\?[^#]*)?(?:#.*)?)$/i
+      : /^((?:.*\/)?[^/]*?\.(?:md|markdown|mdx))((?::\d+(?::\d+|-\d+)?|\(\d+(?:,\d+)?\))?(?:\?[^#]*)?(?:#.*)?)$/i;
+    const mdMatch = mdRe.exec(raw);
+    if (mdMatch) {
+      s = mdMatch[1];
+      anchor = mdMatch[2] ? extractMarkdownHeadingAnchor(`x.md${mdMatch[2]}`) : null;
+    } else {
+      const noLineFrag = raw.replace(/#L\d+(?:C\d+)?(?:-L?\d+(?:C\d+)?)?$/i, "");
+      const lastSep = Math.max(noLineFrag.lastIndexOf("/"), winHint ? noLineFrag.lastIndexOf("\\") : -1);
+      const dirPart = lastSep >= 0 ? noLineFrag.slice(0, lastSep + 1) : "";
+      let basePart = lastSep >= 0 ? noLineFrag.slice(lastSep + 1) : noLineFrag;
+      if (!basePart) return null;
+      const hasExt = (name) => /^.+\.[A-Za-z0-9]{1,15}$/.test(name);
+      const hashIdx = basePart.lastIndexOf("#");
+      if (hashIdx > 0) {
+        const stem = basePart.slice(0, hashIdx);
+        const frag = basePart.slice(hashIdx + 1);
+        if (hasExt(stem) || !hasExt(frag)) {
+          basePart = stem;
+        }
+      }
+      if (winHint) {
+        basePart = basePart.replace(/\?.*$/, "");
+      } else {
+        const qIdx = basePart.indexOf("?");
+        if (qIdx > 0) {
+          const stem = basePart.slice(0, qIdx);
+          const qTail = basePart.slice(qIdx + 1);
+          if (hasExt(stem) || qTail.includes("=") || !hasExt(qTail)) {
+            basePart = stem;
+          }
+        }
+      }
+      const suffix = /(?::\d+(?::\d+|-\d+)?|\(\d+(?:,\d+)?\))$/.exec(basePart);
+      const minIdx = lastSep < 0 && /^[a-zA-Z]:/.test(basePart) ? 2 : 1;
+      if (suffix && suffix.index >= minIdx) basePart = basePart.slice(0, suffix.index);
+      if (!basePart) return null;
+      s = dirPart + basePart;
+    }
   }
 
-  const isAbs = DRIVE_RE.test(s) || s.startsWith("\\\\") || s.startsWith("/");
+  if (s === "~" || s.startsWith("~/") || (winHint && s.startsWith("~\\")) || s === "$HOME" || s.startsWith("$HOME/") || s === "${HOME}" || s.startsWith("${HOME}/")) {
+    if (on || !homeDir) return null;
+    const baseHome = trimPathSlash(homeDir, { windows: winHint || null });
+    if (!baseHome) return null;
+    const rest = s.startsWith("${HOME}") ? s.slice(7) : s.startsWith("$HOME") ? s.slice(5) : s.slice(1);
+    s = rest ? `${baseHome}${/^[\\/]/.test(rest) ? "" : "/"}${winHint ? rest.replace(/\\/g, "/") : rest}` : baseHome;
+  }
+
+  const isAbs = DRIVE_RE.test(s) || (winHint && s.startsWith("\\\\")) || s.startsWith("/");
   if (isAbs) {
-    const win = Boolean(windows) || isWinStart(s);
+    const win = Boolean(windows) || (!on && isWinStart(s));
     const abs = normalizeAbsPath(s, { windows: win });
     if (!abs) return null;
     const wopts = { windows: win };
@@ -422,7 +480,7 @@ export function parseOpenCommandArg(rawArg, { fallbackRoot = "", homeDir = "", o
   }
 
   if (!fallbackRoot) return null;
-  const win = Boolean(windows) || isWinStart(String(fallbackRoot));
+  const win = Boolean(windows) || (!on && isWinStart(String(fallbackRoot)));
   const wopts = { windows: win };
   const base = trimPathSlash(fallbackRoot, wopts);
   const rel = normSlash(s, wopts).replace(/^(?:\.\/)+/, "");

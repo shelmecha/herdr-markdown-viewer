@@ -37,7 +37,7 @@ function makeIsolatedModHarness({ api, storageMap, failBySpaceSet = () => false,
 
   const evalMarkdown = stripExportsAndImports(
     markdownSrc,
-    "MD_RE, TASK_LINE_RE, INLINE, LINE, joinPath, normSlash, normKey, parentDir, toLF, detectEol, restoreEol, resolveLinkTarget, resolveWikilinkTargets, isWatchedByFilesTree, parseCalloutBlock, parseFrontmatterProperties, extractDisplayMath, parseMarkdownBlocks, serializeBlocks, headingSlug, stripExtendedComments, extractFootnoteDefinitions, formatMathUnicode, footnoteAnchor, transformExtendedMarkdown, extractOutlineTree, filterOutlineTree, collectParentIds, toggleTaskLineInBlock, listFenceFlags, applyFormatToState, resolveTerminalMarkdownLink",
+    "MD_RE, TASK_LINE_RE, INLINE, LINE, joinPath, normSlash, normKey, parentDir, toLF, detectEol, restoreEol, resolveLinkTarget, resolveWikilinkTargets, isWatchedByFilesTree, parseCalloutBlock, parseFrontmatterProperties, extractDisplayMath, parseMarkdownBlocks, serializeBlocks, headingSlug, stripExtendedComments, extractFootnoteDefinitions, formatMathUnicode, footnoteAnchor, transformExtendedMarkdown, extractOutlineTree, filterOutlineTree, collectParentIds, toggleTaskLineInBlock, listFenceFlags, applyFormatToState, parseOpenCommandArg, resolveTerminalMarkdownLink",
   );
   const evalLink = stripExportsAndImports(linkSrc, "handleLink");
   const evalMain = stripExportsAndImports(mainSrc, "default: __defaultExport");
@@ -73,6 +73,11 @@ function makeIsolatedModHarness({ api, storageMap, failBySpaceSet = () => false,
       const mermaidStub = {
         extractMermaidSource: () => null,
         extractLinkDefinitions: () => "",
+        withLinkDefs: (t) => t,
+        fnv1aHex: () => "0",
+        toggleBoundedSet: () => {},
+        mermaidCacheKey: () => "k",
+        scaleSvgForDisplay: (s) => s,
         deriveMermaidPalette: () => ({}),
         compileMermaidSvg: () => ({ ok: false }),
       };
@@ -555,4 +560,263 @@ test("isolated-VM handleLink concurrency, multi-Space mailbox, layout switch, di
   assert.doesNotThrow(() => v4.openAnchor("decisions-and-questions", cx));
   assert.equal(v4.activeBlock, 2);
   assert.equal(anchorGlobal.__scrolledTo, 2);
+});
+
+test("isolated-VM file-viewer.open preserves literal # / ? filenames and resolves heading vs disk probes", async () => {
+  const cmds = [];
+  const nextCmd = () => new Promise((resolve) => { cmds.push(resolve); });
+  const disk = new Map([
+    ["/work/p/notes#draft.md", "# Draft"],
+    ["/work/p/notes?draft.md", "# Query"],
+    ["/work/p/docs/guide.md", "# Top\n\n## Setup\n\nSteps"],
+    ["/work/p/notes.md#backup", "# Literal Backup"],
+    ["/work/p/newer.md", "# Newer"],
+    ["/work/p/newer-iso.md", "# Newer Iso"],
+  ]);
+  const readPaths = [];
+  let currentActiveSpace = "a";
+  const runs = [];
+  const rejectReads = new Map();
+  const deferredReads = new Map();
+  const sharedMap = new Map();
+  const openGlobal = {};
+  const openStorage = new Map();
+  const openHarness = makeIsolatedModHarness({
+    api: {
+      spaces: () => [
+        { id: "a", active: currentActiveSpace === "a", folder: "/work/p", machine: null, tabs: [] },
+        { id: "b", active: currentActiveSpace === "b", folder: "/work/b", machine: null, tabs: [] },
+      ],
+      panes: () => [],
+      focused: () => null,
+      home: () => "/home/me",
+      layout: () => ({ id: "viewer", hidden: false }),
+      window: () => ({ platform: "linux" }),
+      settings: () => ({}),
+      checking: () => false,
+      props: () => ({ bare: true }),
+      shared: (k) => sharedMap.get(k),
+      setShared: (k, v) => { sharedMap.set(k, v); return null; },
+      readTextFile: (p) => {
+        readPaths.push(p);
+        if (rejectReads.has(p)) return Promise.reject(rejectReads.get(p));
+        if (deferredReads.has(p)) return deferredReads.get(p).promise;
+        return Promise.resolve(disk.has(p) ? disk.get(p) : null);
+      },
+      writeTextFile: async () => null,
+      watchFolder: () => Object.assign(new Promise(() => {}), { cancel() {} }),
+      run: (name, args) => { runs.push([name, args]); return null; },
+      nextCommand: nextCmd,
+      theme: () => ({ ansi1: "#1", ansi2: "#2", ansi3: "#3", ansi4: "#4", ansi5: "#5", ansi6: "#6", dim: "#7", foreground: "#8" }),
+    },
+    storageMap: openStorage,
+  });
+
+  const makeDeferred = (p) => {
+    let resolve, reject;
+    const promise = new Promise((res, rej) => { resolve = res; reject = rej; });
+    const d = { promise, resolve, reject };
+    deferredReads.set(p, d);
+    return d;
+  };
+
+  const OpenViewerClass = openHarness.instantiateViewer(openGlobal);
+  const v = new OpenViewerClass();
+  const cmdsDone = [];
+  const spawnCx = {
+    timer: { every() {} },
+    spawn(fn) {
+      cmdsDone.push(fn(spawnCx));
+    },
+    notify() {},
+  };
+  v.init({}, spawnCx);
+  // Note: init() already calls startWakeLoop, startDiskWatchBridge, and listenCommands in that order;
+  // track only the listenCommands task (`cmdsDone[2]`) so resolve-on-close settles cleanly.
+  const cmdTask = cmdsDone[2];
+
+  const sym = Symbol.for("herdr.fileViewer.bus.v2");
+  const settle = async () => {
+    await new Promise((r) => setTimeout(r, 0));
+    await new Promise((r) => setTimeout(r, 0));
+  };
+
+  cmds.shift()("open:notes#draft.md");
+  await settle();
+  assert.equal(openGlobal[sym].bySpace.a.path, "notes#draft.md");
+
+  cmds.shift()("open:notes?draft.md");
+  await settle();
+  assert.equal(openGlobal[sym].bySpace.a.path, "notes?draft.md");
+
+  cmds.shift()("open:docs/guide.md:12:4#setup");
+  await settle();
+  assert.equal(openGlobal[sym].bySpace.a.path, "docs/guide.md");
+  assert.equal(openGlobal[sym].bySpace.a.anchor, "setup");
+
+  cmds.shift()("open:notes.md#backup");
+  await settle();
+  assert.equal(openGlobal[sym].bySpace.a.path, "notes.md#backup");
+  assert.equal(openGlobal[sym].bySpace.a.anchor, undefined);
+  assert.ok(readPaths.includes("/work/p/notes.md#backup"));
+  assert.ok(readPaths.includes("/work/p/docs/guide.md:12:4#setup"));
+
+  // Same-VM terminal-link click during slow open:notes.md#slow1 probe supersedes the probe:
+  const dSlow1 = makeDeferred("/work/p/notes.md#slow1");
+  cmds.shift()("open:notes.md#slow1");
+  await settle();
+  const linkSame = openHarness.instantiateLink(openGlobal);
+  assert.equal(
+    await linkSame.handleLink({
+      link: { kind: "file", raw: "newer.md", path: "/work/p/newer.md" },
+      source: { space: "a", cwd: "/work/p" },
+    }),
+    "handled",
+  );
+  assert.equal(openGlobal[sym].bySpace.a.path, "newer.md");
+  dSlow1.resolve("# Late Slow 1");
+  await settle();
+  assert.equal(openGlobal[sym].bySpace.a.path, "newer.md");
+
+  // Isolated-VM terminal-link click (separate globalThis) during slow open:notes.md#slow2 also supersedes via openLinks/linkIntent:
+  const dSlow2 = makeDeferred("/work/p/notes.md#slow2");
+  cmds.shift()("open:notes.md#slow2");
+  await settle();
+  const linkIso = openHarness.instantiateLink({});
+  assert.equal(
+    await linkIso.handleLink({
+      link: { kind: "file", raw: "newer-iso.md", path: "/work/p/newer-iso.md" },
+      source: { space: "a", cwd: "/work/p" },
+    }),
+    "handled",
+  );
+  v.syncOpenLinkRequest(openGlobal[sym]);
+  assert.equal(openGlobal[sym].bySpace.a.path, "newer-iso.md");
+  dSlow2.resolve("# Late Slow 2");
+  await settle();
+  assert.equal(openGlobal[sym].bySpace.a.path, "newer-iso.md");
+
+  // Rapid second open:notes#draft.md while open:notes.md#slow3 is in flight executes without waiting and supersedes slow3:
+  const dSlow3 = makeDeferred("/work/p/notes.md#slow3");
+  cmds.shift()("open:notes.md#slow3");
+  await settle();
+  cmds.shift()("open:notes#draft.md");
+  await settle();
+  assert.equal(openGlobal[sym].bySpace.a.path, "notes#draft.md");
+  dSlow3.resolve("# Late Slow 3");
+  await settle();
+  assert.equal(openGlobal[sym].bySpace.a.path, "notes#draft.md");
+
+  // 4. Watcher invalidation during in-flight open probe prevents seeding stale cached text:
+  const dWatch = makeDeferred("/work/p/doc.md#watch");
+  cmds.shift()("open:doc.md#watch");
+  await settle();
+  openGlobal[sym].watchGen++;
+  openGlobal[sym].watchEpoch++;
+  openGlobal[sym].onDiskChange?.(["/work/p/doc.md#watch"]);
+  deferredReads.delete("/work/p/doc.md#watch");
+  disk.set("/work/p/doc.md#watch", "# Fresh Disk");
+  dWatch.resolve("# Stale Probe");
+  await settle();
+  assert.equal(openGlobal[sym].bySpace.a.path, "doc.md#watch");
+  v.loadEntry(openGlobal[sym].bySpace.a, spawnCx);
+  await settle();
+  assert.equal(v.workingText, "# Fresh Disk");
+
+  // 5. Reverse cross-VM ordering: older isolated-VM handleLink started BEFORE newer open:/close cannot overwrite it:
+  const dRev = makeDeferred("/work/p/older-rev.md");
+  const pOldIsoClick = openHarness.instantiateLink({}).handleLink({
+    link: { kind: "file", raw: "older-rev.md", path: "/work/p/older-rev.md" },
+    source: { space: "a", cwd: "/work/p" },
+  });
+  cmds.shift()("open:notes#draft.md");
+  await settle();
+  assert.equal(openGlobal[sym].bySpace.a.path, "notes#draft.md");
+  dRev.resolve("# Old Rev");
+  assert.equal(await pOldIsoClick, "handled");
+  v.syncOpenLinkRequest(openGlobal[sym]);
+  assert.equal(openGlobal[sym].bySpace.a.path, "notes#draft.md");
+
+  // 6. Active-Space close routing after switching a -> b before render() preserves dirty edits in a:
+  v.activeSpaceId = "a";
+  v.loadedSpaceId = "a";
+  v.loadedEntry = { root: "/work/p", path: "notes#draft.md", on: null, seq: 1 };
+  v.loadedKey = v.canonicalKey(v.loadedEntry);
+  v.diskText = "# Draft";
+  v.workingText = "# Edited Draft";
+  v.dirty = true;
+  currentActiveSpace = "b";
+  runs.length = 0;
+  const dHoldB = makeDeferred("/work/b/doc.md#hold");
+  cmds.shift()("open:doc.md#hold");
+  await settle();
+  cmds.shift()("close");
+  await settle();
+  dHoldB.resolve("# Late B");
+  await settle();
+  assert.equal(openGlobal[sym].bySpace.a?.path, "notes#draft.md");
+  assert.equal(openGlobal[sym].bySpace.b, undefined);
+  assert.equal(v.spaceBuffers.get("a")?.dirty, true);
+  assert.ok(runs.some(([fn, arg]) => fn === "layout.hide" && arg?.id === "viewer"));
+
+  // 7. Oversize literal file error preserves literal target rather than silently opening stripped basename:
+  currentActiveSpace = "a";
+  v.dirty = false;
+  rejectReads.set("/work/p/big.md#v2", new Error("Text file exceeds 1 MiB"));
+  cmds.shift()("open:big.md#v2");
+  await settle();
+  assert.equal(openGlobal[sym].bySpace.a.path, "big.md#v2");
+  assert.equal(openGlobal[sym].bySpace.a.anchor, undefined);
+
+  // 8. UTF-8 read failure on literal doc.md#bad keeps doc.md#bad rather than falling back to doc.md:
+  rejectReads.set("/work/p/doc.md#bad", new Error("stream did not contain valid UTF-8"));
+  cmds.shift()("open:doc.md#bad");
+  await settle();
+  assert.equal(openGlobal[sym].bySpace.a.path, "doc.md#bad");
+
+  // 8b. EACCES error mentioning #ENOENT in filename keeps guide.md#ENOENT (not guide.md):
+  rejectReads.set("/work/p/guide.md#ENOENT", new Error("EACCES: permission denied, open '/work/p/guide.md#ENOENT'"));
+  cmds.shift()("open:guide.md#ENOENT");
+  await settle();
+  assert.equal(openGlobal[sym].bySpace.a.path, "guide.md#ENOENT");
+
+  // 9. handleLink completing after watchGen++ does not seed stale text into bus.cache:
+  openGlobal[sym].cache.clear();
+  const dLinkWatch = makeDeferred("/work/p/link-watch.md");
+  const pLinkWatch = openHarness.instantiateLink(openGlobal).handleLink({
+    link: { kind: "file", raw: "link-watch.md", path: "/work/p/link-watch.md" },
+    source: { space: "a", cwd: "/work/p" },
+  });
+  openGlobal[sym].watchGen++;
+  dLinkWatch.resolve("# Stale Link Text");
+  await pLinkWatch;
+  assert.equal(openGlobal[sym].cache.has("|/work/p/link-watch.md"), false);
+
+  // 10. Stale legacy openLink does not overwrite consumedLinkIdsBySpace[a] for the newer openLinks entry:
+  const newerId = "5000-new";
+  v.consumedLinkIdsBySpace.a = newerId;
+  sharedMap.set("fileViewer.linkIntentBySpace", { a: 6000 });
+  sharedMap.set("fileViewer.openLinks", { a: { root: "/work/p", path: "new.md", on: null, seq: 6000, linkId: newerId } });
+  sharedMap.set("fileViewer.openLink", { spaceId: "a", root: "/work/p", path: "old-legacy.md", on: null, seq: 1000, linkId: "1000-old" });
+  v.syncOpenLinkRequest(openGlobal[sym]);
+  assert.equal(v.consumedLinkIdsBySpace.a, newerId);
+
+  // 11. Save & Close in Space a finishing after A -> edit B -> switch back to A pre-render preserves B's dirty live buffer:
+  currentActiveSpace = "a";
+  v.activeSpaceId = "b";
+  v.loadedSpaceId = "b";
+  v.loadedEntry = { root: "/work/b", path: "edit-b.md", on: null, seq: 1 };
+  v.loadedKey = v.canonicalKey(v.loadedEntry);
+  v.diskText = "# B Orig";
+  v.workingText = "# B Unsaved Edits";
+  v.dirty = true;
+  openGlobal[sym].bySpace.a = { root: "/work/p", path: "notes#draft.md", on: null, seq: 7000 };
+  v.closeViewer(true, spawnCx, "a", v.canonicalKey(openGlobal[sym].bySpace.a));
+  assert.equal(v.dirty, true);
+  assert.equal(v.workingText, "# B Unsaved Edits");
+  assert.equal(openGlobal[sym].bySpace.a, undefined);
+
+  v.close();
+  while (cmds.length) cmds.shift()("close");
+  await cmdTask;
 });

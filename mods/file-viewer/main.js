@@ -103,6 +103,50 @@ function nextBusSeq(bus) {
   return bus.lastSeq;
 }
 
+function readSharedSpaceMaxSeq(spaceId) {
+  if (!spaceId) return 0;
+  let max = 0;
+  try {
+    const intents = shared("fileViewer.linkIntentBySpace");
+    if (intents && typeof intents === "object" && !Array.isArray(intents)) {
+      max = Math.max(max, Number(intents[spaceId]) || 0);
+    }
+    const legacy = shared("fileViewer.openLink");
+    if (legacy && typeof legacy === "object" && legacy.spaceId === spaceId) {
+      max = Math.max(max, Number(legacy.seq) || 0);
+    }
+    const map = shared("fileViewer.openLinks");
+    if (map && typeof map === "object" && !Array.isArray(map)) {
+      max = Math.max(max, Number(map[spaceId]?.seq) || 0);
+    }
+  } catch {}
+  return max;
+}
+
+function writeSharedSpaceIntent(spaceId, seq) {
+  if (!spaceId || checking()) return;
+  try {
+    const prev = shared("fileViewer.linkIntentBySpace");
+    const next = prev && typeof prev === "object" && !Array.isArray(prev) ? { ...prev } : {};
+    if (seq > (Number(next[spaceId]) || 0)) {
+      next[spaceId] = seq;
+      setShared("fileViewer.linkIntentBySpace", next);
+    }
+  } catch {}
+}
+
+function mintSpaceNavSeq(bus, spaceId) {
+  const prev = Math.max(
+    Number(bus.bySpace[spaceId]?.seq) || 0,
+    Number(bus.latestLinkSeqBySpace?.[spaceId]) || 0,
+    readSharedSpaceMaxSeq(spaceId),
+  );
+  const seq = Math.max(nextBusSeq(bus), prev + 1);
+  bus.lastSeq = Math.max(bus.lastSeq ?? 0, seq);
+  writeSharedSpaceIntent(spaceId, seq);
+  return seq;
+}
+
 function cacheDrop(bus, k) {
   bus.cache.delete(k);
   bus.freshAt?.delete(k);
@@ -527,6 +571,19 @@ export default class FileViewer extends View {
     });
   }
 
+  syncToActiveSpace(cx) {
+    if (checking()) return activeSpace()?.id ?? this.loadedSpaceId;
+    const bus = getBus();
+    this.syncOpenLinkRequest(bus);
+    const space = activeSpace();
+    const sid = space?.id ?? null;
+    if (sid !== this.activeSpaceId) {
+      const requestedKey = sid ? this.canonicalKey(bus.bySpace[sid]) : null;
+      this.switchSpace(sid, requestedKey, cx);
+    }
+    return sid;
+  }
+
   listenCommands(cx) {
     cx.spawn(async (cx) => {
       for (;;) {
@@ -554,33 +611,100 @@ export default class FileViewer extends View {
           this.enterEditMode("visual", cx);
           if (this.parsedDoc.blocks.length > 0) this.activateBlock(0, cx);
         } else if (cmd === "close") {
-          this.closeViewer(false, cx);
+          const sid = this.syncToActiveSpace(cx);
+          this.closeViewer(false, cx, sid);
         } else if (cmd.startsWith("open:")) {
           const rawArg = cmd.slice(5).trim();
           const space = spaces().find((s) => s.active);
+          if (!space) continue;
+          const sid = space.id;
           const allPanes = panes();
           const f = focused();
           const pane = f?.pane ? allPanes.find((p) => p.pane === f.pane) : null;
           const tabPane = !pane?.cwd && f?.tab ? allPanes.find((p) => p.tab === f.tab && p.cwd) : null;
           const fallbackRoot = pane?.cwd || f?.cwd || tabPane?.cwd || space?.folder;
-          const win = !space?.machine && window()?.platform === "windows" && !settings()?.wsl;
+          const on = space?.machine ?? null;
+          const win = !on && window()?.platform === "windows" && !settings()?.wsl;
           let homeDir = "";
           try { homeDir = home() ?? ""; } catch { /* ignore */ }
-          const parsed = parseOpenCommandArg(rawArg, { fallbackRoot: fallbackRoot ?? "", homeDir, on: space?.machine ?? null, windows: Boolean(win) });
-          if (space && parsed) {
-            const bus = getBus();
-            ++bus.navToken;
-            bus.navTokenBySpace[space.id] = (bus.navTokenBySpace[space.id] ?? 0) + 1;
-            bus.bySpace[space.id] = { ...parsed, on: space.machine ?? null, seq: nextBusSeq(bus) };
+          const parseOpts = { fallbackRoot: fallbackRoot ?? "", homeDir, on, windows: Boolean(win) };
+          const parsed = parseOpenCommandArg(rawArg, parseOpts);
+          if (!parsed) continue;
+          const literal = parseOpenCommandArg(rawArg, { ...parseOpts, literal: true });
+          const bus = getBus();
+          this.syncOpenLinkRequest(bus);
+          ++bus.navToken;
+          const spaceNav = (bus.navTokenBySpace[sid] = (bus.navTokenBySpace[sid] ?? 0) + 1);
+          const openSeq = mintSpaceNavSeq(bus, sid);
+          const intentAtStart = Number(shared("fileViewer.linkIntentBySpace")?.[sid]) || 0;
+          const openLinkIdAtStart = this.reqLinkId(shared("fileViewer.openLinks")?.[sid]);
+
+          const commitOpen = (target) => {
+            if (!findNode(layout(), "viewer") || !spaces().some((s) => s.id === sid)) return;
+            bus.bySpace[sid] = { ...target, on, seq: openSeq };
             this.persistBySpace();
-            const viewerHidden = Boolean(findNode(layout(), "viewer")?.hidden);
-            if (!bus.viewerShown || viewerHidden) {
-              bus.viewerShown = true;
-              run("layout.show", { id: "viewer" });
+            if (spaces().find((s) => s.active)?.id === sid) {
+              const viewerHidden = Boolean(findNode(layout(), "viewer")?.hidden);
+              if (!bus.viewerShown || viewerHidden) {
+                bus.viewerShown = true;
+                run("layout.show", { id: "viewer" });
+              }
             }
             bus.wakeFiles?.();
             cx.notify();
+          };
+
+          const needsProbe = Boolean(
+            literal && (literal.root !== parsed.root || literal.path !== parsed.path || parsed.anchor),
+          );
+          if (!needsProbe) {
+            commitOpen(parsed);
+            continue;
           }
+
+          const watchGenAtStart = bus.watchGen;
+          const watchEpochAtStart = bus.watchEpoch;
+          cx.spawn(async () => {
+            let chosen = parsed;
+            let litText = null;
+            const litEntry = { ...literal, on };
+            try {
+              const litFull = joinPath(litEntry.root, litEntry.path, { windows: this.isWinEntry(litEntry) });
+              const probe = await readTextFile(litFull, { on });
+              if (probe !== null) {
+                if (typeof probe === "string") litText = probe;
+                chosen = literal;
+              }
+            } catch (err) {
+              const code = typeof err?.code === "string" ? err.code.toUpperCase() : "";
+              const msg = String(err?.message ?? err ?? "");
+              const absentOrDir = code === "ENOENT" || code === "EISDIR" || code === "ENOTDIR"
+                || /^(?:[A-Za-z]*Error:\s*)?(?:not a regular file|is a directory|no such file(?:\s+or\s+directory)?|(?:ENOENT|EISDIR|ENOTDIR)\b)/i.test(msg);
+              if (!absentOrDir) {
+                chosen = literal;
+              }
+            }
+            if (!this.alive) return;
+            const curIntent = Number(shared("fileViewer.linkIntentBySpace")?.[sid]) || 0;
+            const curOpenLinkId = this.reqLinkId(shared("fileViewer.openLinks")?.[sid]);
+            this.syncOpenLinkRequest(bus);
+            if (
+              bus.navTokenBySpace[sid] !== spaceNav
+              || (Number(bus.bySpace[sid]?.seq) || 0) >= openSeq
+              || (Number(bus.latestLinkSeqBySpace?.[sid]) || 0) > openSeq
+              || curIntent > intentAtStart
+              || curOpenLinkId !== openLinkIdAtStart
+            ) {
+              return;
+            }
+            if (
+              litText !== null && !on && !litText.includes("\0")
+              && bus.watchGen === watchGenAtStart && bus.watchEpoch === watchEpochAtStart
+            ) {
+              cachePut(bus, this.cacheKey(litEntry), litText, watchEpochAtStart, true);
+            }
+            commitOpen(chosen);
+          });
         }
       }
     });
@@ -593,6 +717,10 @@ export default class FileViewer extends View {
       const id = this.reqLinkId(rawReq);
       if (!id || this.consumedLinkIdsBySpace[sid] === id) return;
       const rawSeq = Number(rawReq.seq) || 0;
+      const currentIntent = Number(shared("fileViewer.linkIntentBySpace")?.[sid]) || 0;
+      if (rawSeq > 0 && currentIntent > rawSeq) {
+        return;
+      }
       const cur = bus.bySpace[sid];
       const curSeq = Number(cur?.seq) || 0;
       const alreadyOnBus = cur && this.reqLinkId(cur) === id;
@@ -1127,13 +1255,16 @@ export default class FileViewer extends View {
   }
 
   closeViewer(force, cx, targetSpaceId = this.loadedSpaceId, expectedKey = undefined) {
-    if (this.dirty && !force) {
-      this.confirmClose = true;
+    const bus = getBus();
+    const spaceId = targetSpaceId ?? this.activeSpaceId ?? activeSpace()?.id;
+    const targetDirty = spaceId && this.loadedSpaceId && spaceId !== this.loadedSpaceId
+      ? Boolean(this.spaceBuffers.get(spaceId)?.dirty)
+      : this.dirty;
+    if (targetDirty && !force) {
+      if (!spaceId || !this.loadedSpaceId || spaceId === this.loadedSpaceId) this.confirmClose = true;
       cx.notify();
       return;
     }
-    const bus = getBus();
-    const spaceId = targetSpaceId ?? this.activeSpaceId ?? activeSpace()?.id;
     // Save & Close: a newer file opened in that Space while the write ran must survive.
     if (expectedKey !== undefined && spaceId) {
       const current = bus.bySpace[spaceId];
@@ -1143,20 +1274,34 @@ export default class FileViewer extends View {
         return;
       }
     }
-    const background = spaceId && spaceId !== activeSpace()?.id && spaceId !== this.activeSpaceId;
-    const oldKey = background ? this.canonicalKey(bus.bySpace[spaceId]) : this.loadedKey;
+    const liveOwner = this.loadedSpaceId ?? this.activeSpaceId;
+    const ownsLiveBuffer = !spaceId || !liveOwner || spaceId === liveOwner;
+    const oldKey = !ownsLiveBuffer ? this.canonicalKey(bus.bySpace[spaceId]) : this.loadedKey;
     if (oldKey) {
       const prefix = `${oldKey}#`;
       for (const set of [this.mermaidSourceOpen, this.mermaidZoomActual]) {
         for (const key of set) if (key.startsWith(prefix)) set.delete(key);
       }
     }
-    if (background) {
-      // Closing a Space that is no longer in front: never touch the active Space's file or viewer.
+    if (spaceId) {
+      ++bus.navToken;
+      bus.navTokenBySpace[spaceId] = (bus.navTokenBySpace[spaceId] ?? 0) + 1;
+      mintSpaceNavSeq(bus, spaceId);
+    }
+    const currentActiveId = spaces().find((s) => s.active)?.id ?? null;
+    if (!ownsLiveBuffer) {
+      // Closing a Space other than the one currently loaded in `this.*` (including A -> edit B -> A
+      // before render() parked B): never erase `this.*`'s live buffer.
       delete bus.bySpace[spaceId];
       delete bus.loadedBySpace?.[spaceId];
       this.spaceBuffers.delete(spaceId);
       this.persistBySpace();
+      if (currentActiveId === (spaceId ?? null)) {
+        bus.viewerShown = false;
+        run("layout.hide", { id: "viewer" });
+      }
+      bus.wakeFiles?.();
+      cx.notify();
       return;
     }
     this.confirmClose = false;
@@ -1164,13 +1309,13 @@ export default class FileViewer extends View {
     this.dirty = false;
     if (spaceId) {
       delete bus.bySpace[spaceId];
+      delete bus.loadedBySpace?.[spaceId];
       this.spaceBuffers.delete(spaceId);
       this.persistBySpace();
     }
     this.loadEntry(null, cx);
     // Herdr may already be showing another Space whose render has not reached us yet: read the live
     // active Space, never `this.activeSpaceId`, before hiding the shared viewer panel.
-    const currentActiveId = spaces().find((s) => s.active)?.id ?? null;
     if (currentActiveId === (spaceId ?? null)) {
       bus.viewerShown = false;
       run("layout.hide", { id: "viewer" });
@@ -1241,14 +1386,14 @@ export default class FileViewer extends View {
 
   navigateToLink(target, anchor, entry, space, cx) {
     const bus = getBus();
-    const prevSeq = Number(bus.bySpace[space.id]?.seq) || 0;
+    const seq = mintSpaceNavSeq(bus, space.id);
     ++bus.navToken;
     bus.navTokenBySpace[space.id] = (bus.navTokenBySpace[space.id] ?? 0) + 1;
     bus.bySpace[space.id] = {
       root: target.root,
       path: target.path,
       on: entry.on,
-      seq: Math.max(nextBusSeq(bus), prevSeq + 1),
+      seq,
       ...(anchor ? { anchor } : {}),
     };
     this.persistBySpace();
@@ -2105,7 +2250,10 @@ export default class FileViewer extends View {
               .accessibility_label("Close viewer")
               .tooltip("Close viewer")
               .text_color(t.muted).hover((st) => st.bg(t.hover).text_color(t.foreground))
-              .on_click((_e, cx) => this.closeViewer(false, cx))
+              .on_click((_e, cx) => {
+                const sid = this.syncToActiveSpace(cx);
+                this.closeViewer(false, cx, sid);
+              })
               .child(svg("mods/file-viewer/close.svg").size(14).flex_none())
           )
       )
@@ -2122,9 +2270,14 @@ export default class FileViewer extends View {
                   if (this.confirmClose) this.save(cx, (cx, sid, _live, key) => this.closeViewer(true, cx, sid, key));
                   else if (this.pendingSwitch) {
                     // Read the target at completion: it may have moved from B to C while saving.
-                    this.save(cx, (cx, _sid, live) => {
-                      if (!live) return;
-                      const latestTarget = this.pendingSwitch;
+                    this.save(cx, (cx, sid, live) => {
+                      const latestTarget = sid ? getBus().bySpace[sid] ?? this.pendingSwitch : this.pendingSwitch;
+                      if (latestTarget?.linkId && sid) this.markSpaceLinkConsumed(sid, latestTarget.linkId);
+                      if (!live || (activeSpace()?.id ?? null) !== (sid ?? null)) {
+                        this.pendingSwitch = null;
+                        if (sid) this.spaceBuffers.delete(sid);
+                        return;
+                      }
                       if (!latestTarget) return;
                       this.pendingSwitch = null;
                       this.loadEntry(latestTarget, cx);

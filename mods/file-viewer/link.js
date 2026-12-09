@@ -109,7 +109,7 @@ export async function handleLink(click) {
   const clickSeq = Math.max(nextBusSeq(bus), prevBusSpaceSeq + 1, readSharedSpaceMaxSeq(sid) + 1);
   bus.lastSeq = Math.max(bus.lastSeq, clickSeq);
   bus.latestLinkSeqBySpace[sid] = clickSeq;
-  if (!hadLiveViewer) {
+  try {
     const prevIntents = shared("fileViewer.linkIntentBySpace");
     const nextIntents = prevIntents && typeof prevIntents === "object" && !Array.isArray(prevIntents)
       ? { ...prevIntents }
@@ -118,7 +118,7 @@ export async function handleLink(click) {
       nextIntents[sid] = clickSeq;
       setShared("fileViewer.linkIntentBySpace", nextIntents);
     }
-  }
+  } catch {}
 
   const isSuperseded = () =>
     token !== latestClickTokenBySpace[sid]
@@ -126,6 +126,7 @@ export async function handleLink(click) {
     || clickSeq < (bus.latestLinkSeqBySpace[sid] ?? 0)
     || (!hadLiveViewer && typeof bus.wakeViewer !== "function" && clickSeq < readSharedSpaceMaxSeq(sid));
 
+  const genAtStart = bus.watchGen;
   const epochAtStart = bus.watchEpoch;
   const isWinPath = !target.on && (/^(?:[a-zA-Z]:[\\/]|\\\\|\/\/[^/])/.test(target.absPath) || (window()?.platform === "windows" && !settings()?.wsl));
   const ck = `${target.on ?? ""}|${normKey(target.absPath, { windows: isWinPath, caseInsensitive: isWinPath })}`;
@@ -134,7 +135,9 @@ export async function handleLink(click) {
     if (text === null) cacheDrop(bus, ck);
     if (text === null && !click?.link?.path) return "pass";
     if (isSuperseded()) return "handled";
-    if (typeof text === "string" && !target.on) cachePut(bus, ck, text, epochAtStart, true);
+    if (typeof text === "string" && !target.on && bus.watchGen === genAtStart && bus.watchEpoch === epochAtStart) {
+      cachePut(bus, ck, text, epochAtStart, true);
+    }
   } catch (err) {
     if (isSuperseded()) return "handled";
     const msg = String(err ?? "");

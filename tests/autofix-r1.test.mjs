@@ -98,6 +98,22 @@ test("7. parseOpenCommandArg", () => {
   assert.equal(parseOpenCommandArg("README.md"), null);
   assert.equal(parseOpenCommandArg("   "), null);
   assert.equal(parseOpenCommandArg("~/a.md", { homeDir: "/h", on: "ssh" }), null);
+  assert.deepEqual(parseOpenCommandArg("notes#draft.md", { fallbackRoot: "/work/p" }), { root: "/work/p", path: "notes#draft.md" });
+  assert.deepEqual(parseOpenCommandArg("notes#draft.md#intro", { fallbackRoot: "/work/p" }), { root: "/work/p", path: "notes#draft.md", anchor: "intro" });
+  assert.deepEqual(parseOpenCommandArg("notes?draft.md", { fallbackRoot: "/work/p" }), { root: "/work/p", path: "notes?draft.md" });
+  assert.deepEqual(parseOpenCommandArg("notes?draft.md?plain=1#intro", { fallbackRoot: "/work/p" }), { root: "/work/p", path: "notes?draft.md", anchor: "intro" });
+  assert.deepEqual(parseOpenCommandArg("C#/notes#draft.md#intro", { fallbackRoot: "D:/proj", windows: true }), { root: "D:/proj", path: "C#/notes#draft.md", anchor: "intro" });
+  assert.deepEqual(parseOpenCommandArg("notes#draft.txt", { fallbackRoot: "/work/p" }), { root: "/work/p", path: "notes#draft.txt" });
+  assert.deepEqual(parseOpenCommandArg("notes?draft.txt", { fallbackRoot: "/work/p" }), { root: "/work/p", path: "notes?draft.txt" });
+  assert.deepEqual(parseOpenCommandArg("src/app.js#L10-L20", { fallbackRoot: "/work/p" }), { root: "/work/p", path: "src/app.js" });
+  assert.deepEqual(parseOpenCommandArg("notes.md#backup", { fallbackRoot: "/work/p", literal: true }), { root: "/work/p", path: "notes.md#backup" });
+  assert.deepEqual(parseOpenCommandArg("log.txt:1", { fallbackRoot: "/work/p", literal: true }), { root: "/work/p", path: "log.txt:1" });
+  assert.equal(parseOpenCommandArg("docs/guide.md:12:4", { fallbackRoot: "D:/proj", windows: true, literal: true }), null);
+  assert.equal(parseOpenCommandArg("docs/guide.md?plain=1", { fallbackRoot: "D:/proj", windows: true, literal: true }), null);
+  assert.deepEqual(parseOpenCommandArg("settings.json?raw", { fallbackRoot: "/work/p" }), { root: "/work/p", path: "settings.json" });
+  assert.deepEqual(parseOpenCommandArg("config.json?download.html", { fallbackRoot: "/work/p" }), { root: "/work/p", path: "config.json" });
+  assert.deepEqual(parseOpenCommandArg("README#intro", { fallbackRoot: "/work/p" }), { root: "/work/p", path: "README" });
+  assert.deepEqual(parseOpenCommandArg("guide.md#Setup Guide", { fallbackRoot: "/work/p" }), { root: "/work/p", path: "guide.md" });
 });
 
 test("8. vendor bundle starts with atob shim that decodes base64", () => {

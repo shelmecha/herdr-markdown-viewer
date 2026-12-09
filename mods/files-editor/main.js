@@ -4,7 +4,7 @@
 // This file was changed from the original. See THIRD-PARTY-NOTICES.md in the repository.
 import { View, div, svg } from "gpui-kit";
 import { v_flex, h_flex, Popover, ScrollHandle } from "gpui-base";
-import { spaces, panes, focused, checking, exec, readTextFile, watchFolder, pickFiles, pickFolder, theme, settings, window, props, layout, run, home, shared } from "herdr";
+import { spaces, panes, focused, checking, exec, readTextFile, watchFolder, pickFiles, pickFolder, theme, settings, window, props, layout, run, home, shared, setShared } from "herdr";
 import {
   normKey, favItemKey, itemTargetOpts, under, baseName, favoriteHint, resolveSpaceHome, resolveOpenTarget, resolvePathWindows, formatCopyPath,
   parseFavoritesStore, serializeFavoritesStore, ensureSpaceRecord, isFavorited,
@@ -44,6 +44,49 @@ function nextBusSeq(bus) {
   const now = Date.now();
   bus.lastSeq = now > bus.lastSeq ? now : bus.lastSeq + 1;
   return bus.lastSeq;
+}
+
+function readSharedSpaceMaxSeq(spaceId) {
+  if (!spaceId) return 0;
+  let max = 0;
+  try {
+    const intents = shared("fileViewer.linkIntentBySpace");
+    if (intents && typeof intents === "object" && !Array.isArray(intents)) {
+      max = Math.max(max, Number(intents[spaceId]) || 0);
+    }
+    const legacy = shared("fileViewer.openLink");
+    if (legacy && typeof legacy === "object" && legacy.spaceId === spaceId) {
+      max = Math.max(max, Number(legacy.seq) || 0);
+    }
+    const map = shared("fileViewer.openLinks");
+    if (map && typeof map === "object" && !Array.isArray(map)) {
+      max = Math.max(max, Number(map[spaceId]?.seq) || 0);
+    }
+  } catch {}
+  return max;
+}
+
+function mintSpaceNavSeq(bus, spaceId) {
+  const prev = Math.max(
+    Number(bus.bySpace[spaceId]?.seq) || 0,
+    Number(bus.latestLinkSeqBySpace?.[spaceId]) || 0,
+    readSharedSpaceMaxSeq(spaceId),
+  );
+  const seq = Math.max(nextBusSeq(bus), prev + 1);
+  bus.lastSeq = Math.max(bus.lastSeq ?? 0, seq);
+  if (spaceId && !checking()) {
+    try {
+      const prevIntents = shared("fileViewer.linkIntentBySpace");
+      const nextIntents = prevIntents && typeof prevIntents === "object" && !Array.isArray(prevIntents)
+        ? { ...prevIntents }
+        : {};
+      if (seq > (Number(nextIntents[spaceId]) || 0)) {
+        nextIntents[spaceId] = seq;
+        setShared("fileViewer.linkIntentBySpace", nextIntents);
+      }
+    } catch {}
+  }
+  return seq;
 }
 
 function cacheDrop(bus, k) {
@@ -775,7 +818,7 @@ export default class Files extends View {
     }
     ++bus.navToken;
     bus.navTokenBySpace[space.id] = (bus.navTokenBySpace[space.id] ?? 0) + 1;
-    bus.bySpace[space.id] = { root, path, on: on ?? null, windows: openWin, seq: nextBusSeq(bus) };
+    bus.bySpace[space.id] = { root, path, on: on ?? null, windows: openWin, seq: mintSpaceNavSeq(bus, space.id) };
     const viewerHidden = Boolean(findNode(layout(), "viewer")?.hidden);
     if (!bus.viewerShown || viewerHidden) {
       bus.viewerShown = true;
