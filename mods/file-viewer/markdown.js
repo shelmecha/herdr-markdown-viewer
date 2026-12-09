@@ -388,6 +388,59 @@ export function cleanRawLinkPath(raw, { cwd = "", homeDir = "", on = null, windo
   return normalizeAbsPath(`${baseCwd}/${s}`, { windows });
 }
 
+// Parse the argument of `file-viewer.open:<arg>` into `{ root, path, anchor? }` (or null).
+// Strips `#fragment`, `?query`, and `:line[:col]` / `:a-b` / `(line,col)` suffixes; resolves `~`, `$HOME`, `..`.
+export function parseOpenCommandArg(rawArg, { fallbackRoot = "", homeDir = "", on = null, windows = false } = {}) {
+  if (typeof rawArg !== "string") return null;
+  const raw = rawArg.trim();
+  if (!raw) return null;
+  const anchor = extractMarkdownHeadingAnchor(raw);
+  let s = raw.replace(/#.*$/, "").replace(/\?[^/\\]*$/, "").trim();
+  const suffix = /(?::\d+(?::\d+|-\d+)?|\(\d+(?:,\d+)?\))$/.exec(s);
+  // A drive colon at index 1 (`D:/...`, `D:`) is never a `:line` suffix.
+  if (suffix && suffix.index > 1) s = s.slice(0, suffix.index);
+  if (!s) return null;
+
+  if (s === "~" || s.startsWith("~/") || s.startsWith("~\\") || s.startsWith("$HOME/") || s.startsWith("${HOME}/")) {
+    if (on || !homeDir) return null;
+    const baseHome = trimPathSlash(homeDir, { windows: windows || null });
+    if (!baseHome) return null;
+    const rest = s.startsWith("${HOME}") ? s.slice(7) : s.startsWith("$HOME") ? s.slice(5) : s.slice(1);
+    s = rest ? `${baseHome}${/^[\\/]/.test(rest) ? "" : "/"}${rest.replace(/\\/g, "/")}` : baseHome;
+  }
+
+  const isAbs = DRIVE_RE.test(s) || s.startsWith("\\\\") || s.startsWith("/");
+  if (isAbs) {
+    const win = Boolean(windows) || isWinStart(s);
+    const abs = normalizeAbsPath(s, { windows: win });
+    if (!abs) return null;
+    const wopts = { windows: win };
+    const path = baseName(abs, wopts);
+    const root = absParentDir(abs, wopts);
+    if (!root || !path) return null;
+    return { root, path, ...(anchor ? { anchor } : {}) };
+  }
+
+  if (!fallbackRoot) return null;
+  const win = Boolean(windows) || isWinStart(String(fallbackRoot));
+  const wopts = { windows: win };
+  const base = trimPathSlash(fallbackRoot, wopts);
+  const rel = normSlash(s, wopts).replace(/^(?:\.\/)+/, "");
+  if (!rel || rel.endsWith("/")) return null;
+  const segs = rel.split("/");
+  if (segs.includes("..")) {
+    const abs = /^(?:[a-z]:\/|\/)/i.test(base) ? normalizeAbsPath(`${base}/${rel}`, wopts) : null;
+    if (!abs) return null;
+    const inside = relativeTo(abs, base, wopts);
+    if (inside) return { root: base, path: inside, ...(anchor ? { anchor } : {}) };
+    const path = baseName(abs, wopts);
+    const root = absParentDir(abs, wopts);
+    if (!root || !path) return null;
+    return { root, path, ...(anchor ? { anchor } : {}) };
+  }
+  return { root: base, path: rel, ...(anchor ? { anchor } : {}) };
+}
+
 function relativeUnderRoot(absPath, root, opts = {}) {
   if (!root) return null;
   const cleanRoot = trimPathSlash(root, opts);

@@ -208,6 +208,14 @@ test("all callout SVG assets exist and zero third-party brand mentions leak into
   ]) {
     assert.ok(fs.existsSync(path.join(viewerDir, name)), `Missing ${name}`);
   }
+  for (const modDir of ["../mods/file-viewer", "../mods/files-editor"]) {
+    const dirPath = path.resolve(__dirname, modDir);
+    for (const file of fs.readdirSync(dirPath)) {
+      if (!file.endsWith(".svg")) continue;
+      const svgText = fs.readFileSync(path.join(dirPath, file), "utf8");
+      assert.match(svgText, /viewBox="0 0 24 24"/, `${modDir}/${file} must use unified 24x24 viewBox`);
+    }
+  }
   const banned = new RegExp(["obs", "idian"].join(""), "i");
   for (const rel of ["mods/file-viewer/main.js", "mods/file-viewer/markdown.js", "mods/files-editor/main.js", "mods/files-editor/favorites.js"]) {
     const src = fs.readFileSync(path.resolve(__dirname, "..", rel), "utf8");

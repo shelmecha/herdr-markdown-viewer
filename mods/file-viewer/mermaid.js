@@ -2,7 +2,7 @@
 import { renderMermaidSVG } from "./vendor/beautiful-mermaid.js";
 
 const OPEN_FENCE_RE = /^ {0,3}(`{3,}|~{3,})\s*mermaid(?:\s+.*)?$/i;
-const LINK_DEF_RE = /^ {0,3}\[[^\^\]\r\n]+\]:\s*\S+.*$/;
+const LINK_DEF_STRICT_RE = /^ {0,3}\[(?:[^\^\]\\\r\n]|\\.)+\]:[ \t]*(?:<[^>\r\n]*>|[^\s<>()]+(?:\([^\s<>()]*\)[^\s<>()]*)*)(?:[ \t]+(?:"[^"\r\n]*"|'[^'\r\n]*'|\([^)\r\n]*\)))?[ \t]*$/;
 const FENCE_LINE_RE = /^ {0,3}(`{3,}|~{3,})/;
 
 /** Returns the Mermaid source of a fenced `mermaid` code block, or null for any other block. */
@@ -12,28 +12,51 @@ export function extractMermaidSource(blockRaw) {
   if (!m) return null;
   const fenceChar = m[1][0];
   const fenceLen = m[1].length;
+  const lead = /^ {0,3}/.exec(lines[0])[0].length;
   const rest = lines.slice(1);
   if (rest.length) {
     const closeRe = new RegExp("^ {0,3}" + fenceChar + "{" + fenceLen + ",}\\s*$");
     if (closeRe.test(rest[rest.length - 1])) rest.pop();
   }
-  return rest.join("\n").trim();
+  const stripRe = new RegExp("^ {0," + lead + "}");
+  return rest.map((line) => line.replace(stripRe, "")).join("\n").trim();
 }
 
-/** Collects `[id]: url` reference definitions found outside fenced code blocks. */
+/** Collects strict single-line CommonMark `[id]: url "title"` definitions outside fenced code blocks.
+ *  A definition cannot interrupt a paragraph (CommonMark §4.7). */
 export function extractLinkDefinitions(markdownText) {
   const out = [];
   let fence = null;
+  let canStartDef = true;
+  let prevParagraph = false;
   for (const l of String(markdownText ?? "").replace(/\r\n?/g, "\n").split("\n")) {
     const fm = FENCE_LINE_RE.exec(l);
     if (fence) {
-      if (fm && fm[1][0] === fence.ch && fm[1].length >= fence.len && l.trim() === fm[1].repeat(1) + l.trim().slice(fm[1].length) && /^\s*$/.test(l.trim().slice(fm[1].length))) fence = null;
+      if (fm && fm[1][0] === fence.ch && fm[1].length >= fence.len && /^\s*$/.test(l.trim().slice(fm[1].length))) { fence = null; canStartDef = true; prevParagraph = false; }
       continue;
     }
     if (fm) { fence = { ch: fm[1][0], len: fm[1].length }; continue; }
-    if (LINK_DEF_RE.test(l)) out.push(l);
+    if (/^\s*$/.test(l) || /^ {0,3}#{1,6}(?:\s|$)/.test(l) || /^ {0,3}(?:[-*_][ \t]*){3,}$/.test(l)) {
+      canStartDef = true; prevParagraph = false; continue;
+    }
+    if (prevParagraph && /^ {0,3}(?:=+|-+)\s*$/.test(l)) { canStartDef = true; prevParagraph = false; continue; }
+    if (canStartDef && LINK_DEF_STRICT_RE.test(l)) { out.push(l); canStartDef = true; prevParagraph = false; continue; }
+    canStartDef = false; prevParagraph = true;
   }
   return out.join("\n");
+}
+
+/** Appends link definitions so cross-block `[x][ref]` resolve; no-op when there is nothing to link. */
+export function withLinkDefs(mdText, linkDefs) {
+  if (!linkDefs || !String(mdText ?? "").includes("[")) return mdText;
+  return `${mdText}\n\n${linkDefs}`;
+}
+
+/** Toggles `key` in `set`, evicting the oldest entries beyond `max`. */
+export function toggleBoundedSet(set, key, max = 128) {
+  if (set.has(key)) { set.delete(key); return; }
+  set.add(key);
+  while (set.size > max) set.delete(set.values().next().value);
 }
 
 // ---------- palette ----------
@@ -121,7 +144,8 @@ export function paletteHash(palette) {
 
 export function mermaidCacheKey(source, palette) {
   const norm = String(source ?? "").replace(/\r\n?/g, "\n").trim();
-  return "m-" + fnv1aHex(norm + "\0" + (palette?.hash ?? paletteHash(palette)));
+  // Regenerate disk assets made before the marker and label fixes.
+  return "m-" + fnv1aHex("2\0" + norm + "\0" + (palette?.hash ?? paletteHash(palette)));
 }
 
 /** Stamps exact raster target dimensions onto `<svg>` while preserving `viewBox` so GPUI `resvg`
@@ -241,15 +265,21 @@ function readSize(svg) {
   return Number.isFinite(w) && Number.isFinite(h) && w >= 1 && h >= 1 ? { width: w, height: h } : null;
 }
 
-function normalizeMarkersForUsvg(svg) {
+export function normalizeMarkersForUsvg(svg) {
   // SVG 2 `orient="auto-start-reverse"` is rejected by GPUI's `usvg`; convert to `orient="auto"`
   // and synthesize flipped `*-start` markers whenever `marker-start="url(#id)"` is used.
   const usedStarts = new Set();
+  const reversedIds = new Set();
   for (const m of svg.matchAll(/\bmarker-start="url\(#([^")]+)\)"/g)) usedStarts.add(m[1]);
   svg = svg.replace(/<marker\b([^>]*?)\bid="([^"]+)"([^>]*?)>([\s\S]*?)<\/marker>/g, (full, pre, id, post, inner) => {
-    const attrs = (pre + `id="${id}"` + post).replace(/\borient="auto-start-reverse"/g, 'orient="auto"');
+    const origAttrs = pre + `id="${id}"` + post;
+    const attrs = origAttrs.replace(/\borient="auto-start-reverse"/g, 'orient="auto"');
     const clean = `<marker${attrs}>${inner}</marker>`;
-    if (!usedStarts.has(id)) return clean;
+    // Dedicated `*-start` markers (`arrowhead-start`, `arrowhead-start-<color>`) have a
+    // polygon is already mirrored; they only carry `auto-start-reverse` for SVG 2 renderers, so never re-flip them.
+    const preFlipped = /-start(?:-|$)/.test(id);
+    if (!usedStarts.has(id) || preFlipped || !/\borient="auto-start-reverse"/.test(origAttrs)) return clean;
+    reversedIds.add(id);
     const mw = Number(/\bmarkerWidth="([\d.]+)"/.exec(attrs)?.[1] ?? 8);
     const rx = Number(/\brefX="([\d.]+)"/.exec(attrs)?.[1] ?? mw);
     const startAttrs = attrs
@@ -262,8 +292,8 @@ function normalizeMarkersForUsvg(svg) {
     const flippedInner = inner.replace(/\bpoints="([^"]+)"/g, (_pm, pts) => `points="${flipPts(pts)}"`);
     return `${clean}<marker${startAttrs}>${flippedInner}</marker>`;
   });
-  if (usedStarts.size > 0) {
-    svg = svg.replace(/\bmarker-start="url\(#([^")]+)\)"/g, (_m, id) => `marker-start="url(#${id}-start)"`);
+  if (reversedIds.size > 0) {
+    svg = svg.replace(/\bmarker-start="url\(#([^")]+)\)"/g, (m, id) => (reversedIds.has(id) ? `marker-start="url(#${id}-start)"` : m));
   }
   return svg.replace(/\borient="auto-start-reverse"/g, 'orient="auto"');
 }
@@ -290,6 +320,11 @@ export function compileMermaidSvg(rawSource, palette) {
     const size = readSize(svg);
     if (!size) return { ok: false, reason: "Can't render diagram yet · showing source" };
 
+    // Protect literal label text (and drop unused data-label metadata) from the regex cleanup below.
+    const stash = [];
+    svg = svg.replace(/\sdata-label="[^"]*"/g, "");
+    svg = svg.replace(/<text\b[\s\S]*?<\/text>/g, (blk) =>
+      blk.replace(/>([^<]+)</g, (_m, txt) => `>\x00MTXT_${stash.push(txt) - 1}\x00<`));
     svg = svg.replace(/@import\s+url\([^)]*\);?/g, "");
     svg = svg.replace(/(<svg\b[^>]*?)\sstyle="--bg:[^"]*"/, "$1");
     svg = svg.replace(/svg\s*\{\s*\/\*[\s\S]*?\}/g, "");
@@ -306,6 +341,7 @@ export function compileMermaidSvg(rawSource, palette) {
       if (!/\bheight=/.test(a)) a += ` height="${hInt}"`;
       return `<svg${a}>`;
     });
+    svg = svg.replace(/\x00MTXT_(\d+)\x00/g, (_m, i) => stash[Number(i)]);
 
     const cacheKey = mermaidCacheKey(source, palette);
     return { ok: true, cacheKey, svg, width: size.width, height: size.height };

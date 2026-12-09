@@ -1,7 +1,7 @@
 // Side-by-side Markdown & code viewer with icon-driven Preview, Visual (Live Preview), and Source modes.
 import { View, div, svg, image } from "gpui-kit";
 import { v_flex, h_flex, Editor, EditorState, Input, InputState, TextView, ScrollHandle } from "gpui-base";
-import { appHome, spaces, panes, focused, checking, readTextFile, writeTextFile, watchFolder, theme, settings, window, props, layout, shared, setShared, run, nextCommand } from "herdr";
+import { appHome, home, spaces, panes, focused, checking, readTextFile, writeTextFile, watchFolder, theme, settings, window, props, layout, shared, setShared, run, nextCommand } from "herdr";
 import {
   MD_RE,
   TASK_LINE_RE,
@@ -22,6 +22,7 @@ import {
   toggleTaskLineInBlock,
   listFenceFlags,
   applyFormatToState,
+  parseOpenCommandArg,
   headingSlug,
   parseCalloutBlock,
   parseFrontmatterProperties,
@@ -36,9 +37,10 @@ import {
   collectParentIds,
 } from "./markdown.js";
 import * as fs from "fs/promises";
-import { extractMermaidSource, extractLinkDefinitions, deriveMermaidPalette, mermaidCacheKey, scaleSvgForDisplay, compileMermaidSvg } from "./mermaid.js";
+import { extractMermaidSource, extractLinkDefinitions, withLinkDefs, fnv1aHex, toggleBoundedSet, deriveMermaidPalette, mermaidCacheKey, scaleSvgForDisplay, compileMermaidSvg } from "./mermaid.js";
 
 const MERMAID_CACHE_MAX = 64;
+const MERMAID_RETRY_DELAY_MS = 1000;
 const mermaidCompileCache = new Map();
 const mermaidMemCache = new Map();
 let cacheDirReady = false;
@@ -561,16 +563,15 @@ export default class FileViewer extends View {
           const pane = f?.pane ? allPanes.find((p) => p.pane === f.pane) : null;
           const tabPane = !pane?.cwd && f?.tab ? allPanes.find((p) => p.tab === f.tab && p.cwd) : null;
           const fallbackRoot = pane?.cwd || f?.cwd || tabPane?.cwd || space?.folder;
-          const isAbs = /^(?:[a-zA-Z]:[\\/]|\\\\|\/)/.test(rawArg);
-          const win = !space?.machine && (/^(?:[a-zA-Z]:[\\/]|\\\\)/.test(rawArg) || (window()?.platform === "windows" && !settings()?.wsl));
-          const cleanAbs = isAbs ? normSlash(rawArg, { windows: win }) : "";
-          const root = isAbs ? parentDir(cleanAbs, { windows: win }) : fallbackRoot;
-          const rel = isAbs ? cleanAbs.slice(cleanAbs.lastIndexOf("/") + 1) : rawArg;
-          if (space && root && rel) {
+          const win = !space?.machine && window()?.platform === "windows" && !settings()?.wsl;
+          let homeDir = "";
+          try { homeDir = home() ?? ""; } catch { /* ignore */ }
+          const parsed = parseOpenCommandArg(rawArg, { fallbackRoot: fallbackRoot ?? "", homeDir, on: space?.machine ?? null, windows: Boolean(win) });
+          if (space && parsed) {
             const bus = getBus();
             ++bus.navToken;
             bus.navTokenBySpace[space.id] = (bus.navTokenBySpace[space.id] ?? 0) + 1;
-            bus.bySpace[space.id] = { root, path: rel, on: space.machine ?? null, seq: nextBusSeq(bus) };
+            bus.bySpace[space.id] = { ...parsed, on: space.machine ?? null, seq: nextBusSeq(bus) };
             this.persistBySpace();
             const viewerHidden = Boolean(findNode(layout(), "viewer")?.hidden);
             if (!bus.viewerShown || viewerHidden) {
@@ -1142,7 +1143,15 @@ export default class FileViewer extends View {
         return;
       }
     }
-    if (spaceId && spaceId !== activeSpace()?.id && spaceId !== this.activeSpaceId) {
+    const background = spaceId && spaceId !== activeSpace()?.id && spaceId !== this.activeSpaceId;
+    const oldKey = background ? this.canonicalKey(bus.bySpace[spaceId]) : this.loadedKey;
+    if (oldKey) {
+      const prefix = `${oldKey}#`;
+      for (const set of [this.mermaidSourceOpen, this.mermaidZoomActual]) {
+        for (const key of set) if (key.startsWith(prefix)) set.delete(key);
+      }
+    }
+    if (background) {
       // Closing a Space that is no longer in front: never touch the active Space's file or viewer.
       delete bus.bySpace[spaceId];
       delete bus.loadedBySpace?.[spaceId];
@@ -1378,15 +1387,16 @@ export default class FileViewer extends View {
     const visibleTree = filterOutlineTree(fullTree, this.outlineQuery);
 
     const toolBtn = (id, iconName, active, tip, onClick) =>
-      div().id(id).size(26).flex_none().rounded(6).flex().items_center().justify_center().cursor_pointer()
+      div().id(id).size(24).flex_none().rounded(5).flex().items_center().justify_center().cursor_pointer()
         .accessibility_label(tip)
         .tooltip(tip)
         .when(active, (el) => el.bg(t.selected).text_color(t.accent))
         .when(!active, (el) => el.text_color(t.muted).hover((s) => s.bg(t.hover).text_color(t.foreground)))
         .on_click(onClick)
-        .child(svg(`mods/file-viewer/${iconName}.svg`).size(14).flex_none());
+        .child(svg(`mods/file-viewer/${iconName}.svg`).size(13.5).flex_none());
 
-    const topBar = h_flex().h(34).flex_none().px(8).gap(4).items_center().justify_center()
+    const topBar = h_flex().h(32).flex_none().px(10).gap(4).items_center()
+      .child(div().flex_1().min_w(0).truncate().text_size(11.5).font_medium().text_color(t.muted).child("Outline"))
       .child(toolBtn("outline-search-toggle", "search", this.outlineSearchOpen, this.outlineSearchOpen ? "Hide search" : "Search headings", (_e, cx) => this.toggleOutlineSearch(cx)))
       .when(parentIds.size > 0, (bar) =>
         bar.child(toolBtn(
@@ -1404,10 +1414,11 @@ export default class FileViewer extends View {
 
     return v_flex().id("viewer-outline").w(this.clampOutlineWidth(this.outlineWidth)).h_full().min_h(0).flex_none().bg(t.background)
       .child(topBar)
+      .child(div().h(1).w_full().flex_none().bg(t.border))
       .when(this.outlineSearchOpen, (panel) => {
         this.ensureOutlineSearchState();
         return panel.child(
-          h_flex().mx(8).mb(6).h(30).px(8).gap(6).items_center().rounded(6).bg(t.raised).border_1().border_color(t.border)
+          h_flex().mx(8).mt(8).mb(2).h(28).px(8).gap(6).items_center().rounded(5).bg(t.raised).border_1().border_color(t.border)
             .child(svg("mods/file-viewer/search.svg").size(13).flex_none().text_color(t.dim))
             .when(Boolean(this.outlineSearchState), (box) =>
               box.child(div().flex_1().min_w(0).child(Input.new(this.outlineSearchState)))
@@ -1422,13 +1433,13 @@ export default class FileViewer extends View {
                     this.outlineSearchState?.set_value("");
                     cx.notify();
                   })
-                  .child(svg("mods/file-viewer/close.svg").size(11).flex_none())
+                  .child(svg("mods/file-viewer/close.svg").size(12).flex_none())
               )
             )
         );
       })
       .child(
-        v_flex().id("outline-scroll").flex_1().min_h(0).overflow_y_scrollbar().mode("hover").px(8).py(6).gap(2)
+        v_flex().id("outline-scroll").flex_1().min_h(0).overflow_y_scrollbar().mode("hover").px(8).pt(this.outlineSearchOpen ? 6 : 12).pb(8).gap(2)
           .when(visibleTree.length > 0, (list) => list.children(this.renderOutlineNodes(visibleTree, queryActive, t, cx)))
           .when(visibleTree.length === 0, (list) =>
             list.child(div().px(8).py(12).text_size(12).text_color(t.dim).child(queryActive ? "No matching headings" : "No headings"))
@@ -1493,17 +1504,18 @@ export default class FileViewer extends View {
     const cached = mermaidMemCache.get(assetKey);
     if (cached) {
       mermaidMemCache.delete(assetKey);
-      mermaidMemCache.set(assetKey, cached);
-      if (cached.status === "ready") return { ready: true, status: "ready", relPath: cached.relPath };
-      if (cached.status === "error") return { ready: false, status: "error" };
-      return { ready: false, status: "writing" };
+      // Let the failure render as source before a later redraw retries the write.
+      if (cached.status !== "error" || Date.now() < cached.retryAfter) {
+        mermaidMemCache.set(assetKey, cached);
+        return { ready: cached.status === "ready", status: cached.status, relPath: cached.relPath };
+      }
     }
     // `herdr-app check` must not touch the disk.
     if (checking()) return { ready: false, status: "writing" };
 
     const fileName = assetKey + ".svg";
     const svgOut = scaleSvgForDisplay(geom.svg, dispW, dispH);
-    const fresh = { status: "writing", relPath: "data/file-viewer/mermaid/" + fileName, error: null };
+    const fresh = { status: "writing", relPath: "data/file-viewer/mermaid/" + fileName };
     mermaidMemCache.set(assetKey, fresh);
     while (mermaidMemCache.size > MERMAID_CACHE_MAX) mermaidMemCache.delete(mermaidMemCache.keys().next().value);
     cx.spawn(async (cx) => {
@@ -1511,8 +1523,21 @@ export default class FileViewer extends View {
         const dir = appHome().replace(/\\/g, "/") + "/data/file-viewer/mermaid";
         if (!cacheDirReady) { await fs.mkdir(dir, { recursive: true }); cacheDirReady = true; }
         const file = `${dir}/${fileName}`;
-        if (!(await fs.exists(file))) {
-          await fs.writeFile(file, svgOut);
+        let validOnDisk = false;
+        if (await fs.exists(file)) {
+          const current = await fs.readFile(file, "utf8").catch(() => "");
+          validOnDisk = typeof current === "string" && current.trimEnd().endsWith("</svg>");
+        }
+        if (!validOnDisk) {
+          try {
+            await fs.writeFile(file, svgOut);
+          } catch {
+            // The cache directory may have been removed since it was created.
+            cacheDirReady = false;
+            await fs.mkdir(dir, { recursive: true });
+            cacheDirReady = true;
+            await fs.writeFile(file, svgOut);
+          }
         }
         try {
           let lru = [];
@@ -1538,20 +1563,27 @@ export default class FileViewer extends View {
           try { localStorage.setItem("mermaidLru", JSON.stringify(lru)); } catch { /* ignore */ }
         } catch { /* pruning is best effort */ }
         fresh.status = "ready";
-      } catch (e) {
+      } catch {
         fresh.status = "error";
-        fresh.error = String(e?.message ?? e);
+        fresh.retryAfter = Date.now() + MERMAID_RETRY_DELAY_MS;
       }
       if (this.alive) cx.notify();
     });
     return { ready: false, status: "writing" };
   }
 
+  mermaidCardKey(mSrc, seen) {
+    const hash = fnv1aHex(mSrc);
+    const occurrence = seen.get(hash) ?? 0;
+    seen.set(hash, occurrence + 1);
+    return `${this.loadedKey ?? ""}#${hash}:${occurrence}`;
+  }
+
   renderMermaidCard(block, idx, mermaidSrc, t, opts, cx) {
     const visualEditable = Boolean(opts?.visualEditable);
     const editBlockIndex = opts?.editBlockIndex ?? idx;
     const fontFamily = opts?.fontFamily;
-    const key = `${this.loadedKey ?? ""}#${idx}`;
+    const key = opts.cardKey;
     const lum = (hex) => {
       const m = /^#?([0-9a-f]{6})/i.exec(String(hex ?? ""));
       if (!m) return 0;
@@ -1597,7 +1629,7 @@ export default class FileViewer extends View {
                 .tooltip(zoom100 ? "Fit diagram to panel width" : "View at 100% scale (scroll horizontally)")
                 .on_click((_e, cx) => {
                   cx.stop_propagation();
-                  if (this.mermaidZoomActual.has(key)) this.mermaidZoomActual.delete(key); else this.mermaidZoomActual.add(key);
+                  toggleBoundedSet(this.mermaidZoomActual, key);
                   cx.notify();
                 })
                 .child(zoom100 ? "Fit" : "1:1")
@@ -1612,7 +1644,7 @@ export default class FileViewer extends View {
                 .tooltip(showSource ? "Show diagram" : "View Mermaid source")
                 .on_click((_e, cx) => {
                   cx.stop_propagation();
-                  if (this.mermaidSourceOpen.has(key)) this.mermaidSourceOpen.delete(key); else this.mermaidSourceOpen.add(key);
+                  toggleBoundedSet(this.mermaidSourceOpen, key);
                   cx.notify();
                 })
                 .child(svg("mods/file-viewer/mode-source.svg").size(13).flex_none())
@@ -1656,7 +1688,7 @@ export default class FileViewer extends View {
         .when(visualEditable, (el) => el.cursor_pointer().on_click((_e, cx) => { cx.stop_propagation(); this.activateBlock(editBlockIndex, cx); }))
         .when(!visualEditable && needsScaleDown, (el) => el.cursor_pointer().tooltip("Click to zoom 1:1 (scroll horizontally)").on_click((_e, cx) => {
           cx.stop_propagation();
-          this.mermaidZoomActual.add(key);
+          if (!this.mermaidZoomActual.has(key)) toggleBoundedSet(this.mermaidZoomActual, key);
           cx.notify();
         }))
         .child(image(asset.relPath).w(dispW).h(dispH).flex_none());
@@ -1722,7 +1754,7 @@ export default class FileViewer extends View {
     const first = this.parsedDoc.blocks[0];
     const start = first?.kind === "frontmatter" ? first.raw.length + first.sep.length : 0;
     const visible = text.slice(0, start) + stripExtendedComments(text.slice(start), { preserveOffsets: true });
-    this.presentation = { text, visible, linkDefs: extractLinkDefinitions(visible.replaceAll("\0", "")),
+    this.presentation = { text, visible, linkDefs: extractLinkDefinitions(visible.slice(start).replaceAll("\0", "")),
       footnotes: extractFootnoteDefinitions(visible, { commentsStripped: true }) };
     return this.presentation;
   }
@@ -1730,7 +1762,7 @@ export default class FileViewer extends View {
   markdownText(id, raw, state, transform = true) {
     const text = transform ? transformExtendedMarkdown(raw, { footnotes: state.footnotes }) : raw;
     return TextView.markdown(`md-${state.visual ? "visual" : "preview"}-${this.docSeq}-${id}`,
-      transform && state.linkDefs ? text + "\n\n" + state.linkDefs : text)
+      transform ? withLinkDefs(text, state.linkDefs) : text)
       .selectable(!state.visual).on_link_click((url, cx) => this.openLink(url, cx));
   }
 
@@ -1775,7 +1807,7 @@ export default class FileViewer extends View {
     const collapsed = this.propertiesFoldState.has(key);
     const card = v_flex().id("properties-" + id).w_full().min_w(0).rounded(8)
       .bg(t.raised ?? t.surface).border_1().border_color(t.border)
-      .child(h_flex().px(12).py(4).gap(8).items_center().text_color(t.muted)
+      .child(h_flex().px(12).py(6).gap(8).items_center().text_color(t.muted)
         .child(div().flex_1().font_semibold().child("Properties"))
         .child(this.cardButton("properties-fold-" + id, collapsed ? "chevron-right" : "chevron-down",
           collapsed ? "Expand properties" : "Collapse properties", t, (cx) => {
@@ -1792,7 +1824,7 @@ export default class FileViewer extends View {
       const value = div().flex().flex_wrap().min_w(0).flex_1().gap(4);
       if (!values.length) value.child(div().text_color(t.dim).child("—"));
       else for (const text of values) value.child(div().min_w(0)
-        .when(chips, (el) => el.px(8).py(2).rounded(10).bg(t.selected)).child(text || "''"));
+        .when(chips, (el) => el.px(7).py(2).rounded(5).bg(t.selected)).child(text || "''"));
       body.child(h_flex().gap(10).items_start()
         .child(div().w(104).flex_none().truncate().tooltip(key).text_color(t.muted).child(key))
         .child(value));
@@ -1857,7 +1889,7 @@ export default class FileViewer extends View {
     if (block.kind === "code") {
       const mermaid = extractMermaidSource(raw);
       if (mermaid !== null) return this.renderMermaidCard(block, id, mermaid, t,
-        { visualEditable: visual && this.canEdit, editBlockIndex: topIndex, fontFamily }, cx);
+        { visualEditable: visual && this.canEdit, editBlockIndex: topIndex, fontFamily, cardKey: this.mermaidCardKey(mermaid, state.mermaidSeen) }, cx);
     }
     if (block.kind === "frontmatter") return this.renderProperties(block, id, state);
     if (block.kind === "math") return this.renderMath(block, extractDisplayMath(raw) ?? raw, id, state);
@@ -1875,12 +1907,14 @@ export default class FileViewer extends View {
 
   renderMarkdownRows(state) {
     const presentation = this.markdownPresentation();
-    state = { ...state, ...presentation };
+    state = { ...state, ...presentation, mermaidSeen: new Map() };
     let offset = this.parsedDoc.leading.length;
     const rows = this.parsedDoc.blocks.map((block, idx) => {
       const raw = presentation.visible.slice(offset, offset + block.raw.length).replaceAll("\0", "");
       offset += block.raw.length + block.sep.length;
       if (state.visual && this.activeBlock === idx && this.blockEditor) {
+        const mermaid = block.kind === "code" ? extractMermaidSource(raw) : null;
+        if (mermaid !== null) this.mermaidCardKey(mermaid, state.mermaidSeen);
         return this.renderActiveBlock(block, idx, state.t, state.fontFamily, state.fontSize);
       }
       const editable = state.visual && this.canEdit;
@@ -2072,7 +2106,7 @@ export default class FileViewer extends View {
               .tooltip("Close viewer")
               .text_color(t.muted).hover((st) => st.bg(t.hover).text_color(t.foreground))
               .on_click((_e, cx) => this.closeViewer(false, cx))
-              .child(svg("mods/file-viewer/close.svg").size(13))
+              .child(svg("mods/file-viewer/close.svg").size(14).flex_none())
           )
       )
       .child(div().h(1).w_full().flex_none().bg(t.border))
@@ -2132,7 +2166,7 @@ export default class FileViewer extends View {
                   }
                   cx.notify();
                 })
-                .child(svg("mods/file-viewer/close.svg").size(12.5).flex_none())
+                .child(svg("mods/file-viewer/close.svg").size(13.5).flex_none())
             )
         ).child(div().h(1).w_full().flex_none().bg(t.border))
       )
@@ -2153,7 +2187,7 @@ export default class FileViewer extends View {
           mainPane = v_flex().id("viewer-visual-wrap").flex_1().min_w(0).min_h(0)
             .when(this.canEdit, (bar) => bar.child(this.renderToolbar(t)).child(div().h(1).w_full().flex_none().bg(t.border)))
             .child(
-              v_flex().id("viewer-visual-scroll").flex_1().min_h(0).overflow_y_scrollbar().pl(16).pr(12).py(16).gap(4)
+              v_flex().id("viewer-visual-scroll").flex_1().min_h(0).overflow_y_scrollbar().pl(this.canEdit ? 14 : 22).pr(this.canEdit ? 10 : 18).py(16).gap(4)
                 .when(Boolean(this.visualScroll), (sc) => sc.track_scroll(this.visualScroll))
                 .on_click((_e, cx) => {
                   if (this.activeBlock !== null) {
