@@ -43,8 +43,25 @@ export function targetWindows(path, on = null, opts = {}) {
   return isDriveOrUncBackslash(String(path ?? ""));
 }
 
+export function resolvePathWindows(path, on = null, opts = {}) {
+  if (isDriveOrUncBackslash(String(path ?? ""))) return true;
+  if (typeof opts.targetWindows === "boolean") return opts.targetWindows;
+  return Boolean(targetWindows(path, on, opts));
+}
+
+export function formatCopyPath(path, on = null, opts = {}) {
+  if (typeof path !== "string" || !path) return "";
+  return normSlash(path, { windows: resolvePathWindows(path, on, opts) });
+}
+
 export function favItemKey(path, on = null, opts = {}) {
-  return `${on ?? ""}|${normKey(path, { windows: targetWindows(path, on, opts) })}`;
+  return `${on ?? ""}|${normKey(path, { windows: resolvePathWindows(path, on, opts) })}`;
+}
+
+export function itemTargetOpts(item, opts = {}) {
+  if (typeof item?.windows === "boolean") return { ...opts, targetWindows: item.windows };
+  if (item?.unc) return { ...opts, targetWindows: true };
+  return opts;
 }
 
 const winFor = (raw, opts = {}) => opts.windows ?? isWinLike(raw);
@@ -246,12 +263,15 @@ function normalizeItems(items) {
   const normalized = new Map();
   for (const item of Array.isArray(items) ? items : []) {
     if (!isRecord(item) || typeof item.path !== "string") continue;
-    const path = normSlash(item.path);
+    const unc = item.unc === true || /^\\\\/.test(item.path);
+    const path = normSlash(item.path, unc ? { windows: true } : {});
     if (!/^(?:[a-z]:)?\//i.test(path)) continue;
     const on = typeof item.on === "string" ? item.on : null;
-    const key = favItemKey(path, on);
+    const key = favItemKey(path, on, unc ? { targetWindows: true } : {});
     if (!normalized.has(key)) {
-      normalized.set(key, { path, dir: Boolean(item.dir), on, addedAt: Number.isFinite(item.addedAt) ? item.addedAt : 0 });
+      const entry = { path, dir: Boolean(item.dir), on, addedAt: Number.isFinite(item.addedAt) ? item.addedAt : 0 };
+      if (unc && /^\/\/[^/]/.test(path)) entry.unc = true;
+      normalized.set(key, entry);
     }
   }
   return [...normalized.values()];
@@ -266,7 +286,7 @@ export function parseFavoritesStore(rawJson) {
     store.bySpaceId = Object.fromEntries(Object.entries(raw.bySpaceId).filter(([, value]) => isRecord(value)).map(([id, value]) => {
       const folderKey = typeof value.folderKey === "string" && value.folderKey ? value.folderKey : null;
       const items = normalizeItems(value.items);
-      const known = new Set(items.map((item) => favItemKey(item.path, item.on)));
+      const known = new Set(items.map((item) => itemKey(item)));
       return [id, {
         folderKey,
         collapsed: Boolean(value.collapsed),
@@ -294,7 +314,7 @@ export function makeSpaceFolderKey(space, liveHome = null, { userHome = "", wind
 }
 
 const cloneItem = (item) => ({ ...item });
-const itemKey = (item, opts) => favItemKey(item.path, item.on, opts);
+const itemKey = (item, opts = {}) => favItemKey(item.path, item.on, itemTargetOpts(item, opts));
 
 // Accept either `(liveHome, opts)` or a bare `opts` object in the liveHome slot.
 function splitArgs(liveHome, opts) {
@@ -439,21 +459,30 @@ export function ensureSpaceRecord(store, space, liveHome = null, opts = {}) {
 
 export function isFavorited(record, absPath, on = null, opts = {}) {
   const key = favItemKey(absPath, on, opts);
-  return record?.items.some((item) => favItemKey(item.path, item.on, opts) === key) ?? false;
+  return record?.items.some((item) => itemKey(item, opts) === key) ?? false;
 }
 
 function mirrorItems(store, record, opts) {
   syncFolderKey(store, record.folderKey, record, opts.liveSpaceIds, { windows: opts.windows });
 }
 
-export function addFavorite(store, space, { path, dir, on = null, now = Date.now() }, liveHomeArg = null, optsArg = {}) {
+export function addFavorite(store, space, { path, dir, on = null, unc = false, windows, now = Date.now() }, liveHomeArg = null, optsArg = {}) {
   const [liveHome, opts] = splitArgs(liveHomeArg, optsArg);
   const { record } = ensureSpaceRecord(store, space, liveHome, opts);
   if (!record) return;
-  const clean = normSlash(path, { windows: targetWindows(path, on, opts) }), key = favItemKey(clean, on, opts);
-  const existing = record.items.find((item) => favItemKey(item.path, item.on, opts) === key);
-  if (existing) existing.dir = Boolean(dir);
-  else record.items.push({ path: clean, dir: Boolean(dir), on: on ?? null, addedAt: now });
+  const effOpts = itemTargetOpts({ unc, windows }, opts);
+  const win = resolvePathWindows(path, on, effOpts);
+  const clean = normSlash(path, { windows: win }), key = favItemKey(clean, on, { ...opts, targetWindows: win });
+  const isUnc = win && /^\/\/[^/]/.test(clean);
+  const existing = record.items.find((item) => itemKey(item, opts) === key);
+  if (existing) {
+    existing.dir = Boolean(dir);
+    if (isUnc) existing.unc = true; else delete existing.unc;
+  } else {
+    const entry = { path: clean, dir: Boolean(dir), on: on ?? null, addedAt: now };
+    if (isUnc) entry.unc = true;
+    record.items.push(entry);
+  }
   if (!dir) record.openFolders = record.openFolders.filter((open) => decodeOpenFolderKey(open)[0] !== key);
   mirrorItems(store, record, opts);
 }
@@ -463,7 +492,7 @@ export function removeFavorite(store, space, absPath, on = null, liveHomeArg = n
   const { record } = ensureSpaceRecord(store, space, liveHome, opts);
   if (!record) return;
   const key = favItemKey(absPath, on, opts);
-  record.items = record.items.filter((item) => favItemKey(item.path, item.on, opts) !== key);
+  record.items = record.items.filter((item) => itemKey(item, opts) !== key);
   record.openFolders = record.openFolders.filter((open) => decodeOpenFolderKey(open)[0] !== key);
   mirrorItems(store, record, opts);
 }
@@ -472,9 +501,10 @@ export function toggleFavorite(store, space, item, liveHomeArg = null, optsArg =
   const [liveHome, opts] = splitArgs(liveHomeArg, optsArg);
   const { record } = ensureSpaceRecord(store, space, liveHome, opts);
   if (!record) return { favorited: false };
-  const favorited = !isFavorited(record, item.path, item.on, opts);
-  if (favorited) addFavorite(store, space, item, liveHome, opts);
-  else removeFavorite(store, space, item.path, item.on, liveHome, opts);
+  const effOpts = itemTargetOpts(item, opts);
+  const favorited = !isFavorited(record, item.path, item.on, effOpts);
+  if (favorited) addFavorite(store, space, item, liveHome, effOpts);
+  else removeFavorite(store, space, item.path, item.on, liveHome, effOpts);
   return { favorited };
 }
 

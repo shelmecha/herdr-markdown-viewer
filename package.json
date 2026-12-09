@@ -1,6 +1,6 @@
 {
   "name": "herdr-markdown-viewer",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "private": true,
   "type": "module",
   "description": "Side-by-side Markdown & code viewer with Preview, Obsidian-style Visual Live Preview, and Source edit modes for Herdr Desktop",

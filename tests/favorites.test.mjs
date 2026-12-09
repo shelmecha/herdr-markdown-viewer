@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import {
-  normSlash, normKey, favItemKey, under, baseName, parentDir, parentHint, favoriteHint, resolveSpaceHome, resolveOpenTarget,
+  normSlash, normKey, favItemKey, under, baseName, parentDir, parentHint, favoriteHint, resolveSpaceHome, resolveOpenTarget, resolvePathWindows, formatCopyPath, buildBreadcrumbs,
   parseFavoritesStore, serializeFavoritesStore, makeSpaceFolderKey, ensureSpaceRecord, isFavorited,
   addFavorite, removeFavorite, toggleFavorite, setFavoritesCollapsed, toggleFavFolderOpen,
   isWindowsTarget, encodeOpenFolderKey, decodeOpenFolderKey, syncFolderKey, pruneClosedSpaces, translatePickerPathForWsl,
@@ -157,6 +157,116 @@ test("path helpers preserve roots, normalize Windows paths, and disambiguate fav
   assert.equal(parentHint(file.path, "c:\\work\\repo"), "docs");
   assert.equal(parentHint("C:/Work/Repo/readme.md", space.folder), "");
   assert.equal(parentHint("D:/scratch/notes.md", space.folder), "scratch");
+});
+
+test("copied Windows paths use forward slashes and preserve drive and UNC roots", () => {
+  const opts = { windows: true };
+  assert.equal(formatCopyPath("C:\\Work\\Notes.md", null, opts), "C:/Work/Notes.md");
+  assert.equal(formatCopyPath("C:\\Work\\Docs\\\\", null, opts), "C:/Work/Docs");
+  assert.equal(formatCopyPath("C:/", null, opts), "C:/");
+  assert.equal(formatCopyPath("C:\\", null, opts), "C:/");
+  assert.equal(formatCopyPath("\\\\server\\share\\", null, opts), "//server/share");
+  assert.equal(formatCopyPath("//server/share", null, opts), "//server/share");
+});
+
+test("copied POSIX and WSL paths preserve the root and literal backslashes", () => {
+  const opts = { windows: false };
+  assert.equal(formatCopyPath("/", null, opts), "/");
+  assert.equal(formatCopyPath("/home/user/dir/", null, opts), "/home/user/dir");
+  assert.equal(formatCopyPath("/home/user/a\\b.md", null, opts), "/home/user/a\\b.md");
+  assert.equal(formatCopyPath("/mnt/c/a\\b.md", null, opts), "/mnt/c/a\\b.md");
+  assert.equal(formatCopyPath("C:\\Work\\Notes.md", null, opts), "C:/Work/Notes.md");
+});
+
+test("copied remote paths use the target path style", () => {
+  assert.equal(formatCopyPath("/home/user/a\\b.md", "dev", { windows: true }), "/home/user/a\\b.md");
+  assert.equal(formatCopyPath("//home/user/dir/", "dev", { windows: true }), "/home/user/dir");
+  assert.equal(formatCopyPath("D:\\Work\\Notes.md", "win", { windows: false }), "D:/Work/Notes.md");
+  assert.equal(formatCopyPath("\\\\server\\share\\", "win", { windows: false }), "//server/share");
+});
+
+test("copy formatting ignores empty and non-string paths", () => {
+  for (const value of ["", null, undefined, 42, false, {}]) {
+    assert.equal(formatCopyPath(value), "");
+  }
+});
+
+test("composed path style preserves remote/WSL UNC shares, navigated breadcrumbs, favorites, and POSIX backslashes", () => {
+  const uncRoot = "\\\\server\\share\\Docs";
+  const uncWin = resolvePathWindows(uncRoot, "win", { windows: false });
+  assert.equal(uncWin, true);
+
+  const rowPath = under(uncRoot, "Readme.md", { windows: uncWin });
+  assert.equal(formatCopyPath(rowPath, "win", { windows: false, targetWindows: uncWin }), "//server/share/Docs/Readme.md");
+
+  const crumbs = buildBreadcrumbs(uncRoot, { windows: uncWin });
+  assert.equal(formatCopyPath(crumbs.at(-1).path, "win", { windows: false, targetWindows: uncWin }), "//server/share/Docs");
+
+  // Navigating to the share breadcrumb keeps targetWindows=true even though its path starts with "//".
+  const navRoot = crumbs[0].path;
+  assert.equal(navRoot, "//server/share");
+  const navWin = resolvePathWindows(navRoot, "win", { windows: false, targetWindows: uncWin });
+  assert.equal(formatCopyPath(under(navRoot, "Docs", { windows: navWin }), "win", { windows: false, targetWindows: navWin }), "//server/share/Docs");
+
+  // Both tree-pinned UNC items (windows: true) and legacy persisted raw UNC items preserve unc: true across JSON round-trips.
+  const store = parseFavoritesStore(null);
+  const winSpace = { id: "win-1", folder: uncRoot, machine: "win" };
+  addFavorite(store, winSpace, { path: rowPath, dir: false, on: "win", windows: uncWin }, uncRoot, { windows: false });
+  addFavorite(store, winSpace, { path: "/home/dev/plain.md", dir: false, on: "linux" }, "/home/dev", { windows: false });
+  const reloaded = parseFavoritesStore(serializeFavoritesStore(store));
+  const uncFav = reloaded.bySpaceId["win-1"].items.find((i) => i.path === "//server/share/Docs/Readme.md");
+  const plainFav = reloaded.bySpaceId["win-1"].items.find((i) => i.path === "/home/dev/plain.md");
+  assert.equal(uncFav?.unc, true);
+  assert.equal("unc" in plainFav, false);
+  assert.equal(formatCopyPath(uncFav.path, uncFav.on, { windows: false, targetWindows: Boolean(uncFav.unc) }), "//server/share/Docs/Readme.md");
+
+  const legacyUnc = parseFavoritesStore(JSON.stringify({
+    version: 1,
+    bySpaceId: { s: { items: [{ path: uncRoot, dir: true, on: "win" }] } },
+    byFolderKey: {},
+  })).bySpaceId.s.items[0];
+  assert.equal(legacyUnc.unc, true);
+  assert.equal(formatCopyPath(legacyUnc.path, legacyUnc.on, { windows: false, targetWindows: Boolean(legacyUnc.unc) }), "//server/share/Docs");
+
+  // Remote POSIX control: even on a Windows host (windows: true), // collapses and literal backslashes stay intact.
+  const posixRoot = "//home/dev/dir";
+  const posixWin = resolvePathWindows(posixRoot, "linux", { windows: false });
+  assert.equal(posixWin, false);
+  assert.equal(formatCopyPath(under(posixRoot, "a\\b.md", { windows: posixWin }), "linux", { windows: true, targetWindows: posixWin }), "/home/dev/dir/a\\b.md");
+  const posixCrumb = buildBreadcrumbs("/home/dev/a\\b", { windows: posixWin }).at(-1).path;
+  assert.equal(formatCopyPath(posixCrumb, "linux", { windows: true, targetWindows: posixWin }), "/home/dev/a\\b");
+});
+
+test("raw and normalized UNC roots pin, unpin, and deduplicate case-insensitively under WSL and remote Windows", () => {
+  const uncRoot = "\\\\server\\share\\Docs";
+
+  // WSL mode (windows: false, on: null): Pin current folder toggles cleanly on repeated clicks.
+  const wslStore = parseFavoritesStore(null);
+  const wslSpace = { id: "wsl-unc", folder: uncRoot, machine: null };
+  const wslOpts = { windows: false };
+  const wslRootWin = resolvePathWindows(uncRoot, null, wslOpts);
+  assert.equal(isFavorited(wslStore.bySpaceId[wslSpace.id], uncRoot, null, { ...wslOpts, targetWindows: wslRootWin }), false);
+  assert.equal(toggleFavorite(wslStore, wslSpace, { path: uncRoot, dir: true, on: null, windows: wslRootWin }, uncRoot, wslOpts).favorited, true);
+  assert.equal(wslStore.bySpaceId[wslSpace.id].items.length, 1);
+  assert.equal(isFavorited(wslStore.bySpaceId[wslSpace.id], uncRoot, null, { ...wslOpts, targetWindows: wslRootWin }), true);
+  assert.equal(toggleFavorite(wslStore, wslSpace, { path: uncRoot, dir: true, on: null, windows: wslRootWin }, uncRoot, wslOpts).favorited, false);
+  assert.equal(wslStore.bySpaceId[wslSpace.id].items.length, 0);
+
+  // Remote Windows (on: "win"): immediate unpin, post-reload unpin from normalized path, and case deduplication.
+  const remStore = parseFavoritesStore(null);
+  const remSpace = { id: "rem-unc", folder: uncRoot, machine: "win" };
+  const remWin = resolvePathWindows(uncRoot, "win", { windows: false });
+  assert.equal(toggleFavorite(remStore, remSpace, { path: uncRoot, dir: true, on: "win", windows: remWin }, uncRoot, { windows: false }).favorited, true);
+  assert.equal(isFavorited(remStore.bySpaceId[remSpace.id], uncRoot, "win", { windows: false, targetWindows: remWin }), true);
+  assert.equal(toggleFavorite(remStore, remSpace, { path: uncRoot, dir: true, on: "win", windows: remWin }, uncRoot, { windows: false }).favorited, false);
+  assert.equal(remStore.bySpaceId[remSpace.id].items.length, 0);
+
+  addFavorite(remStore, remSpace, { path: uncRoot, dir: true, on: "win", windows: true }, uncRoot, { windows: false });
+  addFavorite(remStore, remSpace, { path: "//SERVER/SHARE/docs", dir: true, on: "win", windows: true }, uncRoot, { windows: false });
+  const reloaded = parseFavoritesStore(serializeFavoritesStore(remStore));
+  assert.equal(reloaded.bySpaceId[remSpace.id].items.length, 1);
+  assert.equal(toggleFavorite(reloaded, remSpace, { path: "//server/share/Docs", dir: true, on: "win", windows: true }, uncRoot, { windows: false }).favorited, false);
+  assert.equal(reloaded.bySpaceId[remSpace.id].items.length, 0);
 });
 
 test("Space home uses the first live cwd in the Space's tabs", () => {

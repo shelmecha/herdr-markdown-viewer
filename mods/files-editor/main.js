@@ -6,7 +6,7 @@ import { View, div, svg } from "gpui-kit";
 import { v_flex, h_flex, Popover, ScrollHandle } from "gpui-base";
 import { spaces, panes, focused, checking, exec, readTextFile, watchFolder, pickFiles, pickFolder, theme, settings, window, props, layout, run, home, shared } from "herdr";
 import {
-  normKey, favItemKey, under, baseName, favoriteHint, resolveSpaceHome, resolveOpenTarget,
+  normKey, favItemKey, itemTargetOpts, under, baseName, favoriteHint, resolveSpaceHome, resolveOpenTarget, resolvePathWindows, formatCopyPath,
   parseFavoritesStore, serializeFavoritesStore, ensureSpaceRecord, isFavorited,
   addFavorite, toggleFavorite, setFavoritesCollapsed, toggleFavFolderOpen,
   encodeOpenFolderKey, decodeOpenFolderKey,
@@ -198,6 +198,8 @@ export default class Files extends View {
     this.marks = {};
     this.alive = true;
     this.hoverSeq = 0;
+    this.copiedId = null;
+    this.copiedStamp = 0;
     this.treeScroll = ScrollHandle.new();
     this.revealSeqBySpace = new Map();
     this.consumedRevealIds = new Set();
@@ -274,7 +276,7 @@ export default class Files extends View {
       this.pendingReveal = plan ? { plan, spaceId: space.id, seq: request.seq } : null;
       this.revealedKey = null;
       if (plan?.action === "follow") this.rootOverrideBySpace.delete(space.id);
-      if (plan?.action === "override") this.rootOverrideBySpace.set(space.id, { cwd: plan.root, on: plan.on });
+      if (plan?.action === "override") this.rootOverrideBySpace.set(space.id, { cwd: plan.root, on: plan.on, windows: plan.windows });
       if (plan && treeKey(this.effectiveLocation(space)) !== this.context?.key) this.refresh(cx);
     }
     const pending = this.pendingReveal;
@@ -334,18 +336,29 @@ export default class Files extends View {
     cx.notify();
   }
 
-  toggleRootOverride(space, { path, on }, cx) {
+  toggleRootOverride(space, { path, on, windows }, cx) {
+    const targetWin = resolvePathWindows(path, on, { windows: this.localWindows(), targetWindows: windows });
     const override = this.rootOverrideBySpace.get(space.id);
-    if (override && favItemKey(override.cwd, override.on) === favItemKey(path, on)) {
+    if (override && favItemKey(override.cwd, override.on, { windows: this.localWindows(), targetWindows: override.windows }) === favItemKey(path, on, { windows: this.localWindows(), targetWindows: targetWin })) {
       this.clearRootOverride(space, cx);
       return;
     }
-    this.rootOverrideBySpace.set(space.id, { cwd: path, on });
+    this.rootOverrideBySpace.set(space.id, {
+      cwd: path,
+      on,
+      windows: targetWin,
+    });
     cx.notify();
   }
 
   localWindows() {
     return !this.on && window()?.platform === "windows" && !settings()?.wsl;
+  }
+
+  rootWindows(space = activeSpace()) {
+    const override = space ? this.rootOverrideBySpace.get(space.id) : null;
+    if (typeof override?.windows === "boolean" && (override.on ?? null) === (this.on ?? null)) return override.windows;
+    return resolvePathWindows(this.root, this.on, { windows: this.localWindows() });
   }
 
   favOpts() {
@@ -358,13 +371,18 @@ export default class Files extends View {
 
   toggleFav(space, item, cx) {
     const opts = this.favOpts();
-    const { favorited } = toggleFavorite(this.favStore, space, item, resolveSpaceHome(space, panes(), opts), opts);
+    const effOpts = itemTargetOpts(item, opts);
+    const { favorited } = toggleFavorite(this.favStore, space, item, resolveSpaceHome(space, panes(), opts), effOpts);
     if (!favorited) {
       const override = this.rootOverrideBySpace.get(space.id);
-      if (item.dir && override && favItemKey(override.cwd, override.on, opts) === favItemKey(item.path, item.on, opts)) {
+      if (item.dir && override && favItemKey(override.cwd, override.on, { ...opts, targetWindows: override.windows }) === favItemKey(item.path, item.on, effOpts)) {
         this.rootOverrideBySpace.delete(space.id);
       }
       if (this.hovered?.startsWith("fav-file-")) this.hovered = null;
+      if (this.copiedId?.startsWith("fav-file-")) {
+        this.copiedId = null;
+        this.copiedStamp++;
+      }
     }
     this.saveFavStore();
     cx.notify();
@@ -376,8 +394,8 @@ export default class Files extends View {
     cx.notify();
   }
 
-  async loadFavFolder(path, on, cx) {
-    const key = favItemKey(path, on);
+  async loadFavFolder(path, on, cx, targetWindows) {
+    const key = favItemKey(path, on, { windows: this.localWindows(), targetWindows });
     if (this.favPending.has(key)) return;
     this.favPending.add(key);
     try {
@@ -396,21 +414,25 @@ export default class Files extends View {
   ensureOpenFavFoldersLoaded(record, cx, refresh = false) {
     for (const fav of record?.items ?? []) {
       if (!fav.dir) continue;
-      const favKey = favItemKey(fav.path, fav.on);
+      const favWin = Boolean(fav.unc) || resolvePathWindows(fav.path, fav.on, { windows: this.localWindows() });
+      const keyOpts = { windows: this.localWindows(), targetWindows: favWin };
+      const favKey = favItemKey(fav.path, fav.on, keyOpts);
       for (const open of record.openFolders) {
         const [k, sub] = decodeOpenFolderKey(open);
         if (k !== favKey) continue;
-        const path = sub ? under(fav.path, sub) : fav.path;
-        const key = favItemKey(path, fav.on);
+        const path = sub ? under(fav.path, sub, { windows: favWin }) : fav.path;
+        const key = favItemKey(path, fav.on, keyOpts);
         if (!this.favPending.has(key) && (refresh || !this.favEntries.has(key))) {
-          cx.spawn((cx) => this.loadFavFolder(path, fav.on, cx));
+          cx.spawn((cx) => this.loadFavFolder(path, fav.on, cx, favWin));
         }
       }
     }
   }
 
   toggleFavFolder(space, record, fav, rel, cx) {
-    toggleFavFolderOpen(this.favStore, space, encodeOpenFolderKey(favItemKey(fav.path, fav.on), rel), resolveSpaceHome(space, panes()), this.favOpts());
+    const favWin = Boolean(fav.unc) || resolvePathWindows(fav.path, fav.on, { windows: this.localWindows() });
+    const favKey = favItemKey(fav.path, fav.on, { windows: this.localWindows(), targetWindows: favWin });
+    toggleFavFolderOpen(this.favStore, space, encodeOpenFolderKey(favKey, rel), resolveSpaceHome(space, panes()), this.favOpts());
     this.saveFavStore();
     this.ensureOpenFavFoldersLoaded(record, cx);
     cx.notify();
@@ -572,6 +594,8 @@ export default class Files extends View {
       this.pending = new Set();
       this.marks = {};
       this.hovered = null;
+      this.copiedId = null;
+      this.copiedStamp++;
       this.prefetchedHoverKey = null;
       this.hoverSeq++;
       this.pickerError = null;
@@ -705,10 +729,10 @@ export default class Files extends View {
     cx.notify();
   }
 
-  prefetchAbs(absPath, on, cx) {
+  prefetchAbs(absPath, on, cx, targetWindows) {
     if (on) return;
-    const bus = getBus(), ck = favItemKey(absPath, on);
-    const watched = this.treeWatches(absPath);
+    const bus = getBus(), ck = favItemKey(absPath, on, { windows: this.localWindows(), targetWindows });
+    const watched = this.treeWatches(absPath, targetWindows);
     if (watched && bus.cache.has(ck) && bus.cacheEpoch.get(ck) === bus.watchEpoch) return;
     const seq = this.hoverSeq;
     cx.timer.after(40, (cx) => {
@@ -726,30 +750,32 @@ export default class Files extends View {
     });
   }
 
-  treeWatches(absPath) {
+  treeWatches(absPath, targetWindows) {
     const root = this.context?.watch?.root;
-    return Boolean(root && resolveOpenTarget(absPath, [root]).root === root);
+    const win = resolvePathWindows(absPath, null, { windows: this.localWindows(), targetWindows });
+    return Boolean(root && resolveOpenTarget(absPath, [root], { windows: win }).root === root);
   }
 
-  openAbsFile(absPath, on, cx) {
+  openAbsFile(absPath, on, cx, targetWindows) {
     const space = activeSpace();
     if (!space) return;
+    const openWin = resolvePathWindows(absPath, on, { windows: this.localWindows(), targetWindows });
     const roots = [
-      (space.machine ?? null) === (on ?? null) ? resolveSpaceHome(space, panes()) : null,
+      (space.machine ?? null) === (on ?? null) ? resolveSpaceHome(space, panes(), { windows: openWin }) : null,
       (this.on ?? null) === (on ?? null) ? this.root : null,
     ];
-    const { root, path } = resolveOpenTarget(absPath, roots);
+    const { root, path } = resolveOpenTarget(absPath, roots, { windows: openWin });
     const bus = getBus();
     // Outside the tree's watcher, only reuse text read during this hover.
-    if (!on && !this.treeWatches(absPath)) {
-      const ck = favItemKey(absPath, on);
+    if (!on && !this.treeWatches(absPath, openWin)) {
+      const ck = favItemKey(absPath, on, { windows: this.localWindows(), targetWindows: openWin });
       if (this.prefetchedHoverKey !== ck) cacheDrop(bus, ck);
       this.prefetchedHoverKey = null;
       this.hoverSeq++;
     }
     ++bus.navToken;
     bus.navTokenBySpace[space.id] = (bus.navTokenBySpace[space.id] ?? 0) + 1;
-    bus.bySpace[space.id] = { root, path, on: on ?? null, seq: nextBusSeq(bus) };
+    bus.bySpace[space.id] = { root, path, on: on ?? null, windows: openWin, seq: nextBusSeq(bus) };
     const viewerHidden = Boolean(findNode(layout(), "viewer")?.hidden);
     if (!bus.viewerShown || viewerHidden) {
       bus.viewerShown = true;
@@ -759,8 +785,24 @@ export default class Files extends View {
     cx.notify();
   }
 
+  copyPath(id, rawPath, on, cx, targetWindows) {
+    const text = formatCopyPath(rawPath, on, { windows: this.localWindows(), targetWindows });
+    if (!text) return;
+    cx.write_to_clipboard(text);
+    this.copiedId = id;
+    const stamp = ++this.copiedStamp;
+    cx.notify();
+    cx.spawn(async (acx) => {
+      await acx.sleep(1400);
+      if (!this.alive || this.copiedStamp !== stamp) return;
+      this.copiedId = null;
+      acx.notify();
+    });
+  }
+
   row({ id, item, depth, open, hint, selected, revealed, rootActive, showChevronSlot, onClick }, t) {
-    const { path, dir, on } = item;
+    const { path, dir, on, windows } = item;
+    const copied = this.copiedId === id;
     const mark = on === this.on ? this.marks[normKey(path)] : null;
     return h_flex().id(id).h(28).flex_none().pl(8 + depth * 16).pr(6).gap(7).items_center().rounded(6).cursor_pointer()
       .when(selected, (el) => el.bg(t.selected).font_medium())
@@ -773,18 +815,24 @@ export default class Files extends View {
         this.hovered = hovered;
         this.prefetchedHoverKey = null;
         this.hoverSeq++;
-        if (over && !dir) this.prefetchAbs(path, on, cx);
+        if (over && !dir) this.prefetchAbs(path, on, cx, windows);
         cx.notify();
       })
       .on_click(onClick)
+      .on_mouse_down("right", (_e, cx) => {
+        cx.stop_propagation();
+        this.copyPath(id, path, on, cx, windows);
+      })
       .when(showChevronSlot, (el) => el.child(dir
         ? icon(open ? "chevron-down" : "chevron-right").size(12).flex_none().text_color(t.dim)
         : div().w(12).flex_none()))
       .child(icon(dir ? "folder" : "file").size(14).flex_none().text_color(selected || rootActive ? t.accent : t.muted))
       .child(div().flex_1().min_w(0).truncate().text_color(t.foreground).child(baseName(path)))
-      .when(Boolean(hint) && this.hovered !== id && !rootActive, (el) =>
+      .when(copied, (el) =>
+        el.child(div().flex_none().whitespace_nowrap().text_size(11).text_color(t.dim).child("Copied path")))
+      .when(!copied && Boolean(hint) && this.hovered !== id && !rootActive, (el) =>
         el.child(div().flex_none().max_w(96).truncate().text_size(11).text_color(t.dim).child(hint)))
-      .when(Boolean(mark), (el) => el.child(div().flex_none().text_size(11)
+      .when(!copied && Boolean(mark), (el) => el.child(div().flex_none().text_size(11)
         .text_color(mark === "A" ? t.ansi2 : mark === "D" || mark === "U" ? t.ansi1 : t.blocked).child(mark)));
   }
 
@@ -807,20 +855,22 @@ export default class Files extends View {
 
   rows(prefix, depth, out, t, space, record, activeKey, reveal) {
     if (out.length >= TOTAL || depth > 40) return out;
+    const win = this.rootWindows(space);
+    const keyOpts = { windows: this.localWindows(), targetWindows: win };
     for (const entry of this.entries.get(prefix) ?? []) {
       if (out.length >= TOTAL) break;
       const path = prefix ? prefix + "/" + entry.name : entry.name;
-      const item = { path: under(this.root, path), dir: entry.dir, on: this.on };
+      const item = { path: under(this.root, path, { windows: win }), dir: entry.dir, on: this.on, windows: win };
       const id = "file-" + path;
       const open = this.folders.has(path);
-      const filled = isFavorited(record, item.path, item.on, { windows: this.localWindows() });
+      const filled = isFavorited(record, item.path, item.on, keyOpts);
       const revealed = !item.dir && this.revealedKey?.context === this.context && this.revealedKey?.path === path;
       if (!item.dir && reveal?.rowPath === path) reveal.rowIndex = out.length;
       const row = this.row({
         id, item, depth, open, showChevronSlot: true,
         revealed,
-        selected: !item.dir && activeKey === favItemKey(item.path, item.on),
-        onClick: (_e, cx) => item.dir ? this.toggle(path, cx) : this.openAbsFile(item.path, item.on, cx),
+        selected: !item.dir && activeKey === favItemKey(item.path, item.on, keyOpts),
+        onClick: (_e, cx) => item.dir ? this.toggle(path, cx) : this.openAbsFile(item.path, item.on, cx, item.windows),
       }, t);
       if (space && this.hovered === id) row.child(this.starButton(id + "-star", space, item, filled, t));
       else if (filled) row.child(this.starIndicator(t));
@@ -834,11 +884,13 @@ export default class Files extends View {
     if (out.length >= TOTAL || depth > 40) return;
     const { t, space, record, openFolders, activeKey, overrideKey, hint, hasDirFav } = context;
     const top = depth === 0;
-    const path = top ? fav.path : under(fav.path, rel.path);
-    const item = { path, dir: top ? fav.dir : rel.dir, on: fav.on };
-    const key = favItemKey(path, fav.on);
+    const favWin = Boolean(fav.unc) || resolvePathWindows(fav.path, fav.on, { windows: this.localWindows() });
+    const keyOpts = { windows: this.localWindows(), targetWindows: favWin };
+    const path = top ? fav.path : under(fav.path, rel.path, { windows: favWin });
+    const item = { path, dir: top ? fav.dir : rel.dir, on: fav.on, unc: Boolean(fav.unc), windows: favWin };
+    const key = favItemKey(path, fav.on, keyOpts);
     const subpath = rel?.path ?? "";
-    const folderKey = encodeOpenFolderKey(favItemKey(fav.path, fav.on), subpath);
+    const folderKey = encodeOpenFolderKey(favItemKey(fav.path, fav.on, keyOpts), subpath);
     const id = "fav-file-" + folderKey;
     const open = item.dir && openFolders.has(folderKey);
     const rootActive = top && item.dir && overrideKey === key;
@@ -847,7 +899,7 @@ export default class Files extends View {
       id, item, depth, open, hint: top ? hint : "", showChevronSlot: !top || hasDirFav,
       selected: !item.dir && activeKey === key,
       rootActive,
-      onClick: (_e, cx) => item.dir ? this.toggleFavFolder(space, record, fav, subpath, cx) : this.openAbsFile(path, item.on, cx),
+      onClick: (_e, cx) => item.dir ? this.toggleFavFolder(space, record, fav, subpath, cx) : this.openAbsFile(path, item.on, cx, item.windows),
     }, t);
 
     if (top) {
@@ -863,7 +915,7 @@ export default class Files extends View {
           .child(icon("folder-input").size(13).flex_none())
       );
     }
-    const filled = isFavorited(record, path, item.on, { windows: this.localWindows() });
+    const filled = isFavorited(record, path, item.on, keyOpts);
     if (hovered || rootActive) row.child(this.starButton(id + "-star", space, item, filled, t));
     else if (!top && filled) row.child(this.starIndicator(t));
     out.push(row);
@@ -926,23 +978,30 @@ export default class Files extends View {
     return div().h(1).w_full().flex_none().bg(t.border);
   }
 
-  navigateToBreadcrumb(space, targetPath, cx) {
+  navigateToBreadcrumb(space, targetPath, cx, targetWindows) {
     if (!space || !targetPath) return;
     const terminal = terminalLocation(space);
     const opts = { windows: this.localWindows() };
+    const win = resolvePathWindows(targetPath, this.on, { ...opts, targetWindows });
+    const termWin = terminal.cwd ? resolvePathWindows(terminal.cwd, terminal.on, opts) : false;
     if (terminal.cwd && (this.on ?? null) === (terminal.on ?? null)
-      && favItemKey(targetPath, this.on, opts) === favItemKey(terminal.cwd, terminal.on, opts)) {
+      && favItemKey(targetPath, this.on, { ...opts, targetWindows: win }) === favItemKey(terminal.cwd, terminal.on, { ...opts, targetWindows: termWin })) {
       this.clearRootOverride(space, cx);
       return;
     }
-    this.rootOverrideBySpace.set(space.id, { cwd: targetPath, on: this.on ?? null });
+    this.rootOverrideBySpace.set(space.id, {
+      cwd: targetPath,
+      on: this.on ?? null,
+      windows: win,
+    });
     cx.notify();
   }
 
   breadcrumbsBar(space, overridden, terminalCwd, t) {
+    const win = this.rootWindows(space);
     const crumbs = buildBreadcrumbs(this.root, {
       userHome: this.on ? "" : home(),
-      windows: this.localWindows(),
+      windows: win,
     });
     if (!crumbs.length) return null;
     const bar = h_flex().id("files-breadcrumbs").w_full().flex_none().flex_wrap()
@@ -956,6 +1015,10 @@ export default class Files extends View {
           div().id(`files-crumb-${i}`).px(4).py(1).rounded(4).text_size(11.5).font_medium()
             .text_color(overridden ? t.accent : t.foreground)
             .tooltip(overridden ? `${this.root} (browsing outside ${terminalCwd || "terminal folder"})` : this.root)
+            .on_mouse_down("right", (_e, cx) => {
+              cx.stop_propagation();
+              this.copyPath(`files-crumb-${i}`, crumb.path, this.on, cx, win);
+            })
             .child(crumb.label)
         );
       } else {
@@ -964,7 +1027,11 @@ export default class Files extends View {
             .text_color(t.muted).hover((s) => s.bg(t.hover).text_color(t.foreground))
             .tooltip(crumb.path)
             .accessibility_label(`Open folder ${crumb.path}`)
-            .on_click((_e, cx) => this.navigateToBreadcrumb(space, crumb.path, cx))
+            .on_click((_e, cx) => this.navigateToBreadcrumb(space, crumb.path, cx, win))
+            .on_mouse_down("right", (_e, cx) => {
+              cx.stop_propagation();
+              this.copyPath(`files-crumb-${i}`, crumb.path, this.on, cx, win);
+            })
             .child(crumb.label)
         );
       }
@@ -981,11 +1048,12 @@ export default class Files extends View {
       .child(div().text_size(12).child(label));
     const { root, on } = this;
     if (root) {
-      const pinned = isFavorited(record, root, on, { windows: this.localWindows() });
+      const win = this.rootWindows(space);
+      const pinned = isFavorited(record, root, on, { windows: this.localWindows(), targetWindows: win });
       menu.child(action("fav-add-current", pinned ? "Unpin current folder" : "Pin current folder",
         pinned ? "star-filled" : "folder-plus", (_e, cx) => {
           this.addMenuOpen = false;
-          this.toggleFav(space, { path: root, dir: true, on }, cx);
+          this.toggleFav(space, { path: root, dir: true, on, windows: win }, cx);
         }));
     }
     if (!on) {
@@ -1024,13 +1092,20 @@ export default class Files extends View {
     const viewerNode = findNode(layout(), "viewer");
     if (viewerNode) bus.viewerShown = !viewerNode.hidden;
     const currentOpen = space ? (bus.loadedBySpace?.[space.id] ?? bus.bySpace[space.id]) : null;
-    const activeKey = bus.viewerShown && currentOpen ? favItemKey(under(currentOpen.root, currentOpen.path), currentOpen.on) : null;
+    const openWin = currentOpen
+      ? (typeof currentOpen.windows === "boolean"
+        ? currentOpen.windows
+        : resolvePathWindows(currentOpen.root, currentOpen.on, { windows: !currentOpen.on && window()?.platform === "windows" && !settings()?.wsl }))
+      : false;
+    const activeKey = bus.viewerShown && currentOpen ? favItemKey(under(currentOpen.root, currentOpen.path, { windows: openWin }), currentOpen.on, { targetWindows: openWin }) : null;
     const record = space ? this.favStore.bySpaceId[space.id] : null;
-    const overrideKey = overridden ? favItemKey(this.root, this.on) : null;
+    const overrideKey = overridden ? favItemKey(this.root, this.on, { windows: this.localWindows(), targetWindows: this.rootWindows(space) }) : null;
     const header = h_flex().h(bare ? 32 : 40).flex_none().px(12).gap(6).items_center()
       .when(bare, (el) => el.text_size(12.5))
       .child(icon("folder").size(14).flex_none().text_color(overridden ? t.accent : t.muted))
       .child((bare ? div().font_medium() : div().font_semibold()).flex_none().child("Files"))
+      .when(this.copiedId?.startsWith("files-crumb-"), (el) =>
+        el.child(div().flex_none().whitespace_nowrap().text_size(11.5).text_color(t.dim).child("Copied path")))
       .child(div().flex_1());
     if (overridden) header.child(
       h_flex().id("files-reset-root").size(24).flex_none().items_center().justify_center().rounded(5).cursor_pointer()
