@@ -216,6 +216,9 @@ export default class FileViewer extends View {
     this.eol = "\n";
     this.workingText = "";
     this.parsedDoc = { leading: "", blocks: [] };
+    this.parsedDocDirty = false;
+    this.presentation = null;
+    this.outlineCache = null;
     this.sourceEditor = null;
     this.blockEditor = null;
     this.activeBlock = null;
@@ -252,6 +255,11 @@ export default class FileViewer extends View {
     this.fileWatchToken = null;
     this.sourceReadonly = null;
     this.saving = false;
+    this.queuedAfterSave = null;
+    this.externalChange = null;
+    this.pendingDiskReload = false;
+    this.windowActive = true;
+    this.focusHandle = null;
     this.refreshToken = 0;
     this.anchorBlock = null;
     this.visualScroll = null;
@@ -262,6 +270,7 @@ export default class FileViewer extends View {
     } catch {}
 
     if (checking()) return;
+    this.focusHandle = typeof cx?.focus_handle === "function" ? cx.focus_handle() : null;
     try {
       const savedStyle = localStorage.getItem("editStyle");
       if (savedStyle === "visual" || savedStyle === "source") this.editStyle = savedStyle;
@@ -309,7 +318,7 @@ export default class FileViewer extends View {
     this.startWakeLoop(cx);
     this.startDiskWatchBridge(cx);
     this.listenCommands(cx);
-    cx.timer.every(800, () => this.syncSpaceVisibility());
+    cx.timer.every(800, (cx) => this.syncSpaceVisibility(cx));
   }
 
   close() {
@@ -419,19 +428,24 @@ export default class FileViewer extends View {
 
   startDiskWatchBridge(cx) {
     const bus = getBus();
-    let pendingPaths = null;
+    const pendingPaths = new Set();
     this.diskFn = (paths) => {
-      pendingPaths = paths;
-      this.diskResolve?.(paths);
+      if (Array.isArray(paths)) {
+        for (const p of paths) pendingPaths.add(p);
+      }
+      this.diskResolve?.();
     };
     bus.onDiskChange = this.diskFn;
     cx.spawn(async (cx) => {
       while (this.alive) {
-        const paths = pendingPaths ?? await new Promise((r) => { this.diskResolve = r; });
-        pendingPaths = null;
+        if (pendingPaths.size === 0) {
+          await new Promise((r) => { this.diskResolve = r; });
+        }
         this.diskResolve = null;
-        if (!this.alive || !paths) continue;
-        if (!this.loadedEntry || this.dirty || this.blockEditor !== null || this.loadedEntry.on) continue;
+        const paths = [...pendingPaths];
+        pendingPaths.clear();
+        if (!this.alive || paths.length === 0) continue;
+        if (!this.loadedEntry || this.loadedEntry.on) continue;
         const entryBefore = this.loadedEntry, seqBefore = this.loadSeq, keyBefore = this.loadedKey;
         const myRefresh = ++this.refreshToken, epochBefore = bus.watchEpoch;
         const wopts = { windows: this.isWinEntry(entryBefore) };
@@ -447,9 +461,56 @@ export default class FileViewer extends View {
         if (!hit) continue;
         try {
           const fresh = await readTextFile(fullPath, { on: null });
-          if (!this.alive || this.dirty || this.blockEditor !== null || this.loadSeq !== seqBefore || this.loadedKey !== keyBefore || this.refreshToken !== myRefresh) continue;
-          this.applyFreshText(fresh, entryBefore, cx, epochBefore);
+          if (!this.alive || this.loadSeq !== seqBefore || this.loadedKey !== keyBefore || this.refreshToken !== myRefresh) continue;
+          if (!this.dirty && this.blockEditor === null) {
+            this.applyFreshText(fresh, entryBefore, cx, epochBefore);
+          } else {
+            this.applyExternalDiskSnapshot(fresh, entryBefore, cx, epochBefore);
+          }
         } catch {}
+      }
+    });
+  }
+
+  applyExternalDiskSnapshot(fresh, entry, cx, epoch = getBus().watchEpoch) {
+    if (!entry) return;
+    if (!entry.on) {
+      const bus = getBus();
+      const ck = this.cacheKey(entry);
+      if (fresh === null) cacheDrop(bus, ck);
+      else if (typeof fresh === "string") cachePut(bus, ck, fresh, epoch, true);
+    }
+    if (fresh === this.diskText) {
+      const changed = Boolean(this.externalChange) || this.pendingDiskReload;
+      this.externalChange = null;
+      this.pendingDiskReload = false;
+      if (changed) cx.notify();
+      return;
+    }
+    this.externalChange = {
+      kind: fresh === null ? "deleted" : "modified",
+      diskText: typeof fresh === "string" ? fresh : null,
+      dismissed: false,
+    };
+    if (!this.dirty && this.blockEditor !== null) {
+      this.pendingDiskReload = true;
+    }
+    cx.notify();
+  }
+
+  checkDiskChangeWhileEditing(cx) {
+    if (!this.loadedEntry || checking()) return;
+    const entry = this.loadedEntry, seqBefore = this.loadSeq, keyBefore = this.loadedKey;
+    const myRefresh = ++this.refreshToken, epochBefore = getBus().watchEpoch;
+    const fullPath = joinPath(entry.root, entry.path, { windows: this.isWinEntry(entry) });
+    cx.spawn(async (cx) => {
+      let fresh;
+      try { fresh = await readTextFile(fullPath, { on: entry.on ?? null }); } catch { return; }
+      if (!this.alive || this.loadSeq !== seqBefore || this.loadedKey !== keyBefore || this.refreshToken !== myRefresh) return;
+      if (!this.dirty && this.blockEditor === null) {
+        this.applyFreshText(fresh, entry, cx, epochBefore);
+      } else {
+        this.applyExternalDiskSnapshot(fresh, entry, cx, epochBefore);
       }
     });
   }
@@ -514,6 +575,8 @@ export default class FileViewer extends View {
       cachePut(bus, ck, fresh, epoch, true);
     }
     this.fileError = null;
+    this.externalChange = null;
+    this.pendingDiskReload = false;
     this.loading = false;
     this.applyLoadedText(fresh, false);
     if (this.sourceEditor && this.sourceReadonly !== !this.canEdit) {
@@ -553,7 +616,7 @@ export default class FileViewer extends View {
     const fullPath = joinPath(entry.root, entry.path, wopts), dirPath = parentDir(fullPath, wopts);
     const caseOpts = this.caseOpts(entry);
     const fullNorm = normKey(fullPath, caseOpts), dirNorm = normKey(dirPath, caseOpts);
-    cx.spawn(async () => {
+    cx.spawn(async (acx) => {
       while (this.alive && this.fileWatchToken === token && this.loadedKey === keyForEntry) {
         let paths;
         try {
@@ -561,11 +624,14 @@ export default class FileViewer extends View {
           this.fileWatch = pending;
           paths = await pending;
         } catch {
-          return;
+          await acx.sleep(1500);
+          continue;
         }
         if (!this.alive || this.fileWatchToken !== token || this.loadedKey !== keyForEntry) return;
         if (Array.isArray(paths) && paths.some((p) => { const n = normKey(p, caseOpts); return n === fullNorm || n === dirNorm; })) {
           this.diskFn?.(paths);
+        } else {
+          await acx.sleep(1500);
         }
       }
     });
@@ -593,6 +659,7 @@ export default class FileViewer extends View {
           if (this.viewMode === "preview") {
             this.enterEditMode(this.editStyle, cx);
           } else {
+            this.ensureParsedDoc();
             this.commitActiveBlock();
             this.sourceEditor?.blur();
             this.viewMode = "preview";
@@ -603,12 +670,14 @@ export default class FileViewer extends View {
         } else if (cmd === "edit-source") {
           this.enterEditMode("source", cx);
         } else if (cmd === "preview") {
+          this.ensureParsedDoc();
           this.commitActiveBlock();
           this.sourceEditor?.blur();
           this.viewMode = "preview";
           cx.notify();
         } else if (cmd === "activate-first") {
           this.enterEditMode("visual", cx);
+          this.ensureParsedDoc();
           if (this.parsedDoc.blocks.length > 0) this.activateBlock(0, cx);
         } else if (cmd === "close") {
           const sid = this.syncToActiveSpace(cx);
@@ -757,8 +826,15 @@ export default class FileViewer extends View {
     }
   }
 
-  syncSpaceVisibility() {
+  syncSpaceVisibility(cx) {
     if (checking()) return;
+    const active = window()?.active !== false;
+    const refocused = active && this.windowActive === false;
+    this.windowActive = active;
+    if (refocused && cx && this.loadedEntry) {
+      if (!this.dirty && this.blockEditor === null) this.refreshCleanBufferFromDisk(cx);
+      else this.checkDiskChangeWhileEditing(cx);
+    }
     const bus = getBus();
     this.syncOpenLinkRequest(bus);
     const viewerNode = findNode(layout(), "viewer");
@@ -801,9 +877,14 @@ export default class FileViewer extends View {
       this.sourceEditor.on("change", (_e, cx) => {
         if (!this.sourceEditor) return;
         this.workingText = this.sourceEditor.value();
-        this.parsedDoc = parseMarkdownBlocks(this.workingText);
+        if (this.viewMode === "edit" && this.editStyle === "source" && !this.outlineOpen) {
+          this.parsedDocDirty = true;
+        } else {
+          this.parsedDoc = parseMarkdownBlocks(this.workingText);
+          this.parsedDocDirty = false;
+        }
         this.docSeq++;
-        const nextDirty = this.workingText !== toLF(this.diskText);
+        const nextDirty = toLF(this.workingText) !== toLF(this.diskText);
         const changed = nextDirty !== this.dirty || Boolean(this.note);
         this.dirty = nextDirty;
         this.note = null;
@@ -812,14 +893,27 @@ export default class FileViewer extends View {
     }
   }
 
-  commitActiveBlock() {
+  ensureParsedDoc() {
+    if (this.parsedDocDirty) {
+      this.parsedDoc = parseMarkdownBlocks(this.workingText);
+      this.parsedDocDirty = false;
+    }
+    return this.parsedDoc;
+  }
+
+  commitActiveBlock(cx = null) {
     if (this.activeBlock === null || !this.blockEditor) return;
     this.blockEditor.blur();
     this.blockEditor.release();
     this.blockEditor = null;
     this.activeBlock = null;
     this.parsedDoc = parseMarkdownBlocks(this.workingText);
+    this.parsedDocDirty = false;
     this.docSeq++;
+    if (this.pendingDiskReload && !this.dirty && cx) {
+      this.pendingDiskReload = false;
+      this.refreshCleanBufferFromDisk(cx);
+    }
   }
 
   // Map a block index through `commitActiveBlock()`, which re-parses and may split/merge blocks.
@@ -856,6 +950,7 @@ export default class FileViewer extends View {
 
   activateBlock(idx, cx) {
     if (!this.canEdit) return;
+    this.ensureParsedDoc();
     if (this.activeBlock === idx && this.blockEditor) {
       this.blockEditor.focus();
       return;
@@ -891,7 +986,7 @@ export default class FileViewer extends View {
       const nextLines = cur.raw.split("\n").length;
       this.workingText = serializeBlocks(this.parsedDoc);
       if (this.sourceEditor) this.sourceEditor.set_value(this.workingText);
-      const nextDirty = this.workingText !== toLF(this.diskText);
+      const nextDirty = toLF(this.workingText) !== toLF(this.diskText);
       const changed = nextDirty !== this.dirty || prevLines !== nextLines || Boolean(this.note);
       this.dirty = nextDirty;
       this.note = null;
@@ -912,7 +1007,7 @@ export default class FileViewer extends View {
     blocks.push({ kind: "paragraph", raw: initialText ?? "", sep: "\n" });
     this.workingText = serializeBlocks(this.parsedDoc);
     if (this.sourceEditor) this.sourceEditor.set_value(this.workingText);
-    this.dirty = this.workingText !== toLF(this.diskText);
+    this.dirty = toLF(this.workingText) !== toLF(this.diskText);
     this.activateBlock(blocks.length - 1, cx);
   }
 
@@ -937,7 +1032,7 @@ export default class FileViewer extends View {
     blocks.splice(idx + 1, 0, { kind: "paragraph", raw: "", sep: "\n\n" });
     this.workingText = serializeBlocks(this.parsedDoc);
     if (this.sourceEditor) this.sourceEditor.set_value(this.workingText);
-    this.dirty = this.workingText !== toLF(this.diskText);
+    this.dirty = toLF(this.workingText) !== toLF(this.diskText);
     this.activateBlock(idx + 1, cx);
   }
 
@@ -948,24 +1043,26 @@ export default class FileViewer extends View {
       doc.blocks[idx].raw = this.blockEditor.value();
       const text = serializeBlocks(doc);
       const [start, , end] = this.blockOffsets(doc, idx);
-      this.commitActiveBlock();
+      this.commitActiveBlock(cx);
       this.workingText = text.slice(0, start) + text.slice(end);
       this.parsedDoc = parseMarkdownBlocks(this.workingText);
     } else {
       idx = this.resolveIdxAfterCommit(idx);
-      this.commitActiveBlock();
+      this.commitActiveBlock(cx);
       if (!this.parsedDoc.blocks[idx]) return;
       this.parsedDoc.blocks.splice(idx, 1);
       this.workingText = serializeBlocks(this.parsedDoc);
     }
     if (this.sourceEditor) this.sourceEditor.set_value(this.workingText);
-    this.dirty = this.workingText !== toLF(this.diskText);
+    this.dirty = toLF(this.workingText) !== toLF(this.diskText);
     this.docSeq++;
+    this.focusHandle?.focus();
     cx.notify();
   }
 
   toggleTaskCheckbox(blockIdx, lineIdx, cx, quoteDepth = 0) {
     if (!this.canEdit) return;
+    this.ensureParsedDoc();
     // Committing the active block re-parses and may split/merge blocks (a heading above a task
     // list can turn into a list item and merge with it): track the task line by character offset.
     let offset = null;
@@ -979,7 +1076,7 @@ export default class FileViewer extends View {
         for (let k = 0; k < lineIdx && k < lines.length; k++) offset += lines[k].length + 1;
       }
     }
-    this.commitActiveBlock();
+    this.commitActiveBlock(cx);
     if (offset !== null) {
       blockIdx = this.blockIndexAtOffset(offset);
       const resolved = this.parsedDoc.blocks[blockIdx];
@@ -995,13 +1092,15 @@ export default class FileViewer extends View {
     block.raw = nextRaw;
     this.workingText = serializeBlocks(this.parsedDoc);
     if (this.sourceEditor) this.sourceEditor.set_value(this.workingText);
-    this.dirty = this.workingText !== toLF(this.diskText);
+    this.dirty = toLF(this.workingText) !== toLF(this.diskText);
     this.note = null;
     this.docSeq++;
+    this.focusHandle?.focus();
     cx.notify();
   }
 
   enterEditMode(style, cx) {
+    this.ensureParsedDoc();
     this.commitActiveBlock();
     if (style === "visual" || style === "source") {
       this.editStyle = style;
@@ -1018,6 +1117,7 @@ export default class FileViewer extends View {
     } else {
       this.sourceEditor?.blur();
       this.parsedDoc = parseMarkdownBlocks(this.workingText);
+      this.parsedDocDirty = false;
     }
     this.viewMode = "edit";
     cx.notify();
@@ -1035,20 +1135,29 @@ export default class FileViewer extends View {
     this.workingText = truncated ? lf.slice(0, cut) + "\n… (file truncated)" : lf;
     this.canEdit = !this.loadedEntry?.on && !truncated;
     this.parsedDoc = parseMarkdownBlocks(this.workingText);
+    this.parsedDocDirty = false;
+    this.presentation = null;
+    this.outlineCache = null;
     this.dirty = false;
     this.note = null;
+    this.externalChange = null;
+    this.pendingDiskReload = false;
     this.docSeq++;
     if (resetMode && this.loadedEntry) {
       this.viewMode = MD_RE.test(this.loadedEntry.path) ? "preview" : "edit";
     }
+    if (this.loadedEntry && MD_RE.test(this.loadedEntry.path) && !checking()) {
+      this.markdownPresentation();
+    }
   }
 
   snapshotBuffer() {
+    this.ensureParsedDoc();
     return {
       loadedKey: this.loadedKey, loadedEntry: this.loadedEntry, diskText: this.diskText, eol: this.eol,
       workingText: this.workingText, parsedDoc: this.parsedDoc, dirty: this.dirty, canEdit: this.canEdit,
       viewMode: this.viewMode, editStyle: this.editStyle, fileError: this.fileError, note: this.note,
-      loadedSeqStamp: this.loadedSeqStamp,
+      externalChange: this.externalChange, loadedSeqStamp: this.loadedSeqStamp,
     };
   }
 
@@ -1060,8 +1169,12 @@ export default class FileViewer extends View {
       loadedKey: saved.loadedKey, loadedEntry: saved.loadedEntry, diskText: saved.diskText, eol: saved.eol,
       workingText: saved.workingText, parsedDoc: saved.parsedDoc, dirty: saved.dirty, canEdit: saved.canEdit,
       viewMode: saved.viewMode, editStyle: saved.editStyle, fileError: saved.fileError, note: saved.note,
-      loadedSeqStamp: saved.loadedSeqStamp,
+      externalChange: saved.externalChange ?? null, loadedSeqStamp: saved.loadedSeqStamp,
     });
+    this.parsedDocDirty = false;
+    this.pendingDiskReload = false;
+    this.presentation = null;
+    this.outlineCache = null;
     this.loading = false;
     this.docSeq++;
     const entry = this.loadedEntry;
@@ -1071,6 +1184,7 @@ export default class FileViewer extends View {
     this.watchOpenFileDir(entry, cx);
     this.publishLoaded(cx);
     if (entry && !this.dirty) this.refreshCleanBufferFromDisk(cx);
+    else if (entry && this.dirty) this.checkDiskChangeWhileEditing(cx);
   }
 
   // Keep each Space's open file, unsaved edits and mode across Space switches.
@@ -1096,10 +1210,15 @@ export default class FileViewer extends View {
     this.diskText = null;
     this.workingText = "";
     this.parsedDoc = { leading: "", blocks: [] };
+    this.parsedDocDirty = false;
+    this.presentation = null;
+    this.outlineCache = null;
     this.canEdit = false;
     this.dirty = false;
     this.note = null;
     this.fileError = null;
+    this.externalChange = null;
+    this.pendingDiskReload = false;
     this.loading = false;
     this.docSeq++;
     this.watchOpenFileDir(null, cx);
@@ -1116,9 +1235,14 @@ export default class FileViewer extends View {
     this.diskText = null;
     this.workingText = "";
     this.parsedDoc = { leading: "", blocks: [] };
+    this.parsedDocDirty = false;
+    this.presentation = null;
+    this.outlineCache = null;
     this.canEdit = false;
     this.dirty = false;
     this.note = null;
+    this.externalChange = null;
+    this.pendingDiskReload = false;
 
     const nextKey = this.canonicalKey(entry);
     this.loadedKey = nextKey;
@@ -1155,7 +1279,7 @@ export default class FileViewer extends View {
       && bus.cacheEpoch?.get(ck) === bus.watchEpoch;
     const cached = useCache && !entry.on && !bypassCache && (recentlyFetched || watchedByTree) ? bus.cache.get(ck) : undefined;
 
-    if (typeof cached === "string") {
+    if (typeof cached === "string" && cached.length <= 16000) {
       bus.freshAt?.delete(ck);
       this.applyLoadedText(cached, true);
       this.loading = false;
@@ -1167,6 +1291,7 @@ export default class FileViewer extends View {
           cx.notify();
         });
       }
+      this.refreshCleanBufferFromDisk(cx);
       return;
     }
 
@@ -1200,27 +1325,47 @@ export default class FileViewer extends View {
 
   // `afterSave(cx, spaceId, live)` runs once the write lands; `live` is false when the user
   // switched Spaces while the write was in flight.
-  save(cx, afterSave) {
+  save(cx, afterSave, { expectedOverride = undefined } = {}) {
     // A second Ctrl+S during an in-flight write would send a stale `expected` and report a false conflict.
-    if (this.saving) return;
+    if (this.saving) {
+      if (afterSave) this.queuedAfterSave = afterSave;
+      return;
+    }
+    if (this.activeBlock !== null && this.blockEditor) {
+      const cur = this.parsedDoc.blocks[this.activeBlock];
+      if (cur && cur.raw !== this.blockEditor.value()) {
+        cur.raw = this.blockEditor.value();
+        this.workingText = serializeBlocks(this.parsedDoc);
+        if (this.sourceEditor) this.sourceEditor.set_value(this.workingText);
+        this.dirty = toLF(this.workingText) !== toLF(this.diskText);
+      }
+    } else if (this.sourceEditor && this.editStyle === "source") {
+      const val = this.sourceEditor.value();
+      if (val !== this.workingText) {
+        this.workingText = val;
+        this.parsedDocDirty = true;
+        this.docSeq++;
+        this.dirty = toLF(this.workingText) !== toLF(this.diskText);
+      }
+    }
     if (!this.canEdit || !this.dirty || !this.loadedEntry) {
-      afterSave?.(cx, this.loadedSpaceId ?? this.activeSpaceId, true);
+      afterSave?.(cx, this.loadedSpaceId ?? this.activeSpaceId, true, this.loadedKey);
       return;
     }
     const { root, path, on } = this.loadedEntry;
     const keyAtStart = this.loadedKey;
     const spaceIdAtStart = this.loadedSpaceId ?? this.activeSpaceId ?? activeSpace()?.id;
-    const reqAtStart = this.loadSeq;
-    const workingAtStart = this.workingText;
-    const outText = restoreEol(workingAtStart, this.eol);
-    const expected = this.diskText;
+    const workingLF = toLF(this.workingText);
+    const outText = restoreEol(workingLF, this.eol);
+    const expected = expectedOverride !== undefined ? expectedOverride : this.diskText;
     const entryAtStart = this.loadedEntry;
     const wopts = { windows: this.isWinEntry(entryAtStart) };
+    const fullPath = joinPath(root, path, wopts);
     const epochAtStart = getBus().watchEpoch;
     this.saving = true;
     cx.spawn(async (cx) => {
       try {
-        await writeTextFile(joinPath(root, path, wopts), outText, expected);
+        await writeTextFile(fullPath, outText, expected);
         const bus = getBus();
         if (!on) cachePut(bus, this.cacheKey(entryAtStart), outText, epochAtStart, true);
         // Update the parked buffer of the Space that started the save.
@@ -1228,25 +1373,49 @@ export default class FileViewer extends View {
         if (buf && buf.loadedKey === keyAtStart) {
           buf.diskText = outText;
           buf.eol = detectEol(outText);
-          buf.dirty = buf.workingText !== toLF(outText);
+          buf.dirty = toLF(buf.workingText) !== toLF(outText);
           buf.note = "Saved";
+          buf.externalChange = null;
         }
         // And the live buffer, even after an A -> B -> A switch that bumped `loadSeq`.
         const live = this.activeSpaceId === spaceIdAtStart && this.loadedKey === keyAtStart;
         if (live) {
           this.diskText = outText;
           this.eol = detectEol(outText);
-          this.dirty = this.workingText !== toLF(outText);
+          this.dirty = toLF(this.workingText) !== toLF(outText);
           this.note = "Saved";
+          this.externalChange = null;
+          this.pendingDiskReload = false;
         }
         const stillDirty = live ? this.dirty : Boolean(buf?.dirty);
-        if (afterSave && !stillDirty) afterSave(cx, spaceIdAtStart, live, keyAtStart);
-      } catch {
-        const message = "File changed on disk — reopen before saving";
+        const queued = this.queuedAfterSave;
+        this.queuedAfterSave = null;
+        if (!stillDirty) {
+          afterSave?.(cx, spaceIdAtStart, live, keyAtStart);
+          if (queued && queued !== afterSave) queued(cx, spaceIdAtStart, live, keyAtStart);
+        }
+      } catch (err) {
+        this.queuedAfterSave = null;
+        const bus = getBus();
+        if (!on) cacheDrop(bus, this.cacheKey(entryAtStart));
+        let diskNow = undefined;
+        try { diskNow = await readTextFile(fullPath, { on: on ?? null }); } catch {}
         const snap = this.spaceBuffers.get(spaceIdAtStart);
-        if (snap?.loadedKey === keyAtStart) snap.note = message;
-        // Also the live buffer, even after an A -> B -> A switch that bumped `loadSeq`.
-        if (this.activeSpaceId === spaceIdAtStart && this.loadedKey === keyAtStart) this.note = message;
+        const live = this.activeSpaceId === spaceIdAtStart && this.loadedKey === keyAtStart;
+        if (diskNow !== undefined && diskNow !== expected) {
+          const ext = {
+            kind: diskNow === null ? "deleted" : "modified",
+            diskText: typeof diskNow === "string" ? diskNow : null,
+            dismissed: false,
+          };
+          if (snap?.loadedKey === keyAtStart) { snap.externalChange = ext; snap.note = null; }
+          if (live) { this.externalChange = ext; this.note = null; }
+        } else {
+          const rawMsg = String(err?.message ?? err ?? "").replace(/^(?:[A-Za-z]*Error:\s*)+/, "").trim();
+          const message = rawMsg ? `Save failed: ${rawMsg}` : "Could not save file";
+          if (snap?.loadedKey === keyAtStart) snap.note = message;
+          if (live) this.note = message;
+        }
       } finally {
         this.saving = false;
         cx.notify();
@@ -1403,6 +1572,7 @@ export default class FileViewer extends View {
 
   // `#heading-slug` links: jump to the heading block (activating it in Visual mode).
   openAnchor(rawSlug, cx) {
+    this.ensureParsedDoc();
     let slug = String(rawSlug ?? "");
     try { slug = decodeURIComponent(slug); } catch {}
     const visual = this.viewMode === "edit" && this.editStyle === "visual";
@@ -1525,7 +1695,11 @@ export default class FileViewer extends View {
   }
 
   renderOutlinePane(t, cx) {
-    const fullTree = extractOutlineTree(this.parsedDoc);
+    this.ensureParsedDoc();
+    if (this.outlineCache?.docSeq !== this.docSeq) {
+      this.outlineCache = { docSeq: this.docSeq, tree: extractOutlineTree(this.parsedDoc) };
+    }
+    const fullTree = this.outlineCache.tree;
     const parentIds = collectParentIds(fullTree);
     const allCollapsed = parentIds.size > 0 && [...parentIds].every((id) => this.outlineCollapsed.has(id));
     const queryActive = Boolean(this.outlineQuery.trim());
@@ -1627,7 +1801,7 @@ export default class FileViewer extends View {
       ));
   }
 
-  getMermaidGeometry(source, palette) {
+  getMermaidGeometry(source, palette, cx) {
     if (typeof source !== "string" || !source.trim()) return { ok: false, reason: "Empty Mermaid diagram" };
     const baseKey = mermaidCacheKey(source, palette);
     const hit = mermaidCompileCache.get(baseKey);
@@ -1636,13 +1810,29 @@ export default class FileViewer extends View {
       mermaidCompileCache.set(baseKey, hit);
       return hit;
     }
-    const res = compileMermaidSvg(source, palette);
-    const entry = res.ok
-      ? { ok: true, baseKey, svg: res.svg, width: res.width, height: res.height }
-      : { ok: false, reason: res.reason };
-    mermaidCompileCache.set(baseKey, entry);
+    if (checking() || !cx) {
+      const res = compileMermaidSvg(source, palette);
+      const entry = res.ok
+        ? { ok: true, baseKey, svg: res.svg, width: res.width, height: res.height }
+        : { ok: false, reason: res.reason };
+      mermaidCompileCache.set(baseKey, entry);
+      while (mermaidCompileCache.size > MERMAID_CACHE_MAX) mermaidCompileCache.delete(mermaidCompileCache.keys().next().value);
+      return entry;
+    }
+    const pending = { ok: true, status: "compiling", baseKey };
+    mermaidCompileCache.set(baseKey, pending);
     while (mermaidCompileCache.size > MERMAID_CACHE_MAX) mermaidCompileCache.delete(mermaidCompileCache.keys().next().value);
-    return entry;
+    cx.spawn(async (acx) => {
+      const res = compileMermaidSvg(source, palette);
+      const entry = res.ok
+        ? { ok: true, baseKey, svg: res.svg, width: res.width, height: res.height }
+        : { ok: false, reason: res.reason };
+      mermaidCompileCache.delete(baseKey);
+      mermaidCompileCache.set(baseKey, entry);
+      while (mermaidCompileCache.size > MERMAID_CACHE_MAX) mermaidCompileCache.delete(mermaidCompileCache.keys().next().value);
+      if (this.alive) acx.notify();
+    });
+    return pending;
   }
 
   ensureMermaidAsset(geom, dispW, dispH, assetKey, cx) {
@@ -1737,12 +1927,15 @@ export default class FileViewer extends View {
     };
     const isDark = lum(t.background ?? t.raised) < 0.5;
     const palette = deriveMermaidPalette(t, isDark);
-    const geom = this.getMermaidGeometry(mermaidSrc, palette);
+    const geom = this.getMermaidGeometry(mermaidSrc, palette, cx);
     const showSource = this.mermaidSourceOpen.has(key);
     const zoom100 = this.mermaidZoomActual.has(key);
 
     let needsScaleDown = false, dispW = 0, dispH = 0, assetState = { ready: false, status: "error" };
-    if (geom.ok) {
+    if (geom.ok && geom.status === "compiling") {
+      assetState = { ready: false, status: "compiling" };
+      dispH = 88;
+    } else if (geom.ok) {
       // `on_size_change` reports logical px directly (`gpui-kit.d.ts:746`).
       const rawAvailW = Math.max(200, Math.floor((this.viewerWidth ?? 520) - 74));
       const fitW = Math.max(200, Math.floor(rawAvailW / 8) * 8);
@@ -1863,7 +2056,8 @@ export default class FileViewer extends View {
         .on_key_down((e, cx) => {
           if (e.keystroke === "escape") {
             cx.stop_propagation();
-            this.commitActiveBlock();
+            this.commitActiveBlock(cx);
+            this.focusHandle?.focus();
             cx.notify();
           }
         })
@@ -1880,7 +2074,7 @@ export default class FileViewer extends View {
                     .hover((st) => st.bg(t.hover))
                     .accessibility_label("Done editing block (Esc)")
                     .tooltip("Done (Esc)")
-                    .on_click((_e, cx) => { cx.stop_propagation(); this.commitActiveBlock(); cx.notify(); })
+                    .on_click((_e, cx) => { cx.stop_propagation(); this.commitActiveBlock(cx); this.focusHandle?.focus(); cx.notify(); })
                     .child(svg("mods/file-viewer/check.svg").size(13).flex_none())
                 )
             )
@@ -1894,20 +2088,82 @@ export default class FileViewer extends View {
   }
 
   markdownPresentation() {
+    this.ensureParsedDoc();
     const text = this.workingText;
-    if (text === this.presentation?.text) return this.presentation;
-    const first = this.parsedDoc.blocks[0];
+    if (this.presentation && this.presentation.text === text && this.presentation.docSeq === this.docSeq) {
+      return this.presentation;
+    }
+    const doc = this.parsedDoc;
+    const first = doc.blocks[0];
     const start = first?.kind === "frontmatter" ? first.raw.length + first.sep.length : 0;
-    const visible = text.slice(0, start) + stripExtendedComments(text.slice(start), { preserveOffsets: true });
-    this.presentation = { text, visible, linkDefs: extractLinkDefinitions(visible.slice(start).replaceAll("\0", "")),
-      footnotes: extractFootnoteDefinitions(visible, { commentsStripped: true }) };
+    const bodyText = text.slice(start);
+    const hasComments = bodyText.includes("%%");
+    const visible = hasComments
+      ? text.slice(0, start) + stripExtendedComments(bodyText, { preserveOffsets: true })
+      : text;
+    const hasNul = hasComments && visible.includes("\0");
+    let blockOffsets = null;
+    if (hasNul) {
+      blockOffsets = new Array(doc.blocks.length);
+      let offset = doc.leading.length;
+      for (let i = 0; i < doc.blocks.length; i++) {
+        blockOffsets[i] = offset;
+        offset += doc.blocks[i].raw.length + doc.blocks[i].sep.length;
+      }
+    }
+    const linkDefs = extractLinkDefinitions(hasNul ? visible.slice(start).replaceAll("\0", "") : bodyText);
+    const footnotes = extractFootnoteDefinitions(visible, { commentsStripped: true, parsedDoc: hasNul ? null : doc });
+    this.presentation = {
+      text,
+      docSeq: this.docSeq,
+      visible,
+      hasNul,
+      blockOffsets,
+      linkDefs,
+      footnotes,
+      blockCache: new Array(doc.blocks.length),
+    };
     return this.presentation;
   }
 
+  getBlockView(presentation, block, idx) {
+    let cached = presentation.blockCache[idx];
+    if (cached) return cached;
+    const raw = presentation.hasNul
+      ? presentation.visible.slice(presentation.blockOffsets[idx], presentation.blockOffsets[idx] + block.raw.length).replaceAll("\0", "")
+      : block.raw;
+    const trimmed = raw.trim();
+    let callout = null, mermaid = null, mathFormula = null, properties = null, listInfo = null, mdText = null;
+    if (trimmed) {
+      if (block.kind === "quote") callout = parseCalloutBlock(raw);
+      else if (block.kind === "code") mermaid = extractMermaidSource(raw);
+      else if (block.kind === "frontmatter") properties = parseFrontmatterProperties(raw);
+      else if (block.kind === "math") mathFormula = extractDisplayMath(raw) ?? raw;
+      else if (block.kind === "list") {
+        const lines = toLF(raw).split("\n"), fences = listFenceFlags(lines);
+        if (lines.some((line, index) => !fences[index] && TASK_LINE_RE.test(line))) {
+          listInfo = { lines, fences };
+        }
+      }
+      if (!callout && mermaid === null && block.kind !== "frontmatter" && block.kind !== "math" && block.kind !== "footnote" && !listInfo) {
+        mdText = block.kind === "code"
+          ? raw
+          : withLinkDefs(transformExtendedMarkdown(raw, { footnotes: presentation.footnotes }), presentation.linkDefs);
+      }
+    }
+    cached = { raw, trimmed, callout, mermaid, mathFormula, properties, listInfo, mdText };
+    presentation.blockCache[idx] = cached;
+    return cached;
+  }
+
   markdownText(id, raw, state, transform = true) {
-    const text = transform ? transformExtendedMarkdown(raw, { footnotes: state.footnotes }) : raw;
-    return TextView.markdown(`md-${state.visual ? "visual" : "preview"}-${this.docSeq}-${id}`,
-      transform ? withLinkDefs(text, state.linkDefs) : text)
+    const text = transform ? withLinkDefs(transformExtendedMarkdown(raw, { footnotes: state.footnotes }), state.linkDefs) : raw;
+    return TextView.markdown(`md-${state.visual ? "visual" : "preview"}-${this.docSeq}-${id}`, text)
+      .selectable(!state.visual).on_link_click((url, cx) => this.openLink(url, cx));
+  }
+
+  markdownPrebuiltText(id, text, state) {
+    return TextView.markdown(`md-${state.visual ? "visual" : "preview"}-${this.docSeq}-${id}`, text)
       .selectable(!state.visual).on_link_click((url, cx) => this.openLink(url, cx));
   }
 
@@ -1946,7 +2202,7 @@ export default class FileViewer extends View {
     return card;
   }
 
-  renderProperties(block, id, state) {
+  renderProperties(block, id, state, prebuiltRows = undefined) {
     const { t } = state;
     const key = `${this.loadedKey}#${id}`;
     const collapsed = this.propertiesFoldState.has(key);
@@ -1960,7 +2216,7 @@ export default class FileViewer extends View {
             cx.notify();
           })));
     if (collapsed) return card;
-    const rows = parseFrontmatterProperties(block.raw);
+    const rows = prebuiltRows !== undefined ? prebuiltRows : parseFrontmatterProperties(block.raw);
     const body = v_flex().px(12).pb(8).gap(4).text_size(12);
     if (rows === null) body.child(div().text_color(t.muted).child(toLF(block.raw).split("\n").slice(1, -1).join("\n") || "—"));
     else if (!rows.length) body.child(div().text_color(t.muted).child("No properties"));
@@ -2023,43 +2279,45 @@ export default class FileViewer extends View {
     return list;
   }
 
-  renderRichBlock(block, raw, id, state, startLine = 0, depth = 0) {
+  renderRichBlock(block, raw, id, state, startLine = 0, depth = 0, view = null) {
     const { t, visual, fontFamily, cx, topIndex } = state;
-    if (!raw.trim()) return visual && this.canEdit
+    if (view ? !view.trimmed : !raw.trim()) return visual && this.canEdit
       ? div().text_size(11).text_color(t.dim).child("Comment") : div().h(0);
     if (block.kind === "quote") {
-      const callout = parseCalloutBlock(raw);
+      const callout = view ? view.callout : parseCalloutBlock(raw);
       if (callout) return this.renderCallout(callout, id, state, startLine, depth);
     }
     if (block.kind === "code") {
-      const mermaid = extractMermaidSource(raw);
+      const mermaid = view ? view.mermaid : extractMermaidSource(raw);
       if (mermaid !== null) return this.renderMermaidCard(block, id, mermaid, t,
         { visualEditable: visual && this.canEdit, editBlockIndex: topIndex, fontFamily, cardKey: this.mermaidCardKey(mermaid, state.mermaidSeen) }, cx);
     }
-    if (block.kind === "frontmatter") return this.renderProperties(block, id, state);
-    if (block.kind === "math") return this.renderMath(block, extractDisplayMath(raw) ?? raw, id, state);
+    if (block.kind === "frontmatter") return this.renderProperties(block, id, state, view ? view.properties : undefined);
+    if (block.kind === "math") return this.renderMath(block, view ? view.mathFormula : (extractDisplayMath(raw) ?? raw), id, state);
     if (block.kind === "footnote") return visual && this.canEdit
       ? div().text_size(11).text_color(t.dim).child("Footnote " + (/\[\^([^\]]+)\]/.exec(raw)?.[1] ?? "")) : div().h(0);
     if (block.kind === "hr" && visual) return div().py(6).child(div().h(1).w_full().bg(t.border));
     if (block.kind === "list") {
-      const lines = toLF(raw).split("\n"), fences = listFenceFlags(lines);
-      if (lines.some((line, index) => !fences[index] && TASK_LINE_RE.test(line))) {
-        return this.renderTaskList(lines, fences, id, state, startLine, depth);
+      if (view) {
+        if (view.listInfo) return this.renderTaskList(view.listInfo.lines, view.listInfo.fences, id, state, startLine, depth);
+      } else {
+        const lines = toLF(raw).split("\n"), fences = listFenceFlags(lines);
+        if (lines.some((line, index) => !fences[index] && TASK_LINE_RE.test(line))) {
+          return this.renderTaskList(lines, fences, id, state, startLine, depth);
+        }
       }
     }
+    if (view && view.mdText !== null) return this.markdownPrebuiltText(id, view.mdText, state);
     return this.markdownText(id, raw, state, block.kind !== "code");
   }
 
   renderMarkdownRows(state) {
     const presentation = this.markdownPresentation();
     state = { ...state, ...presentation, mermaidSeen: new Map() };
-    let offset = this.parsedDoc.leading.length;
     const rows = this.parsedDoc.blocks.map((block, idx) => {
-      const raw = presentation.visible.slice(offset, offset + block.raw.length).replaceAll("\0", "");
-      offset += block.raw.length + block.sep.length;
+      const view = this.getBlockView(presentation, block, idx);
       if (state.visual && this.activeBlock === idx && this.blockEditor) {
-        const mermaid = block.kind === "code" ? extractMermaidSource(raw) : null;
-        if (mermaid !== null) this.mermaidCardKey(mermaid, state.mermaidSeen);
+        if (view.mermaid !== null) this.mermaidCardKey(view.mermaid, state.mermaidSeen);
         return this.renderActiveBlock(block, idx, state.t, state.fontFamily, state.fontSize);
       }
       const editable = state.visual && this.canEdit;
@@ -2067,7 +2325,7 @@ export default class FileViewer extends View {
         .when(editable, (el) => el.px(8).py(4).rounded(6).cursor_pointer()
           .hover((st) => st.bg(state.t.hover + "66"))
           .on_click((_e, cx) => { cx.stop_propagation(); this.activateBlock(idx, cx); }))
-        .child(this.renderRichBlock(block, raw, String(idx), { ...state, topIndex: idx }));
+        .child(this.renderRichBlock(block, view.raw, String(idx), { ...state, topIndex: idx }, 0, 0, view));
     });
     if (state.footnotes.size) {
       rows.push(div().mt(10).pt(10).border_t_1().border_color(state.t.border).font_semibold().child("Footnotes"));
@@ -2081,7 +2339,7 @@ export default class FileViewer extends View {
   }
 
   render(cx) {
-    this.syncSpaceVisibility();
+    this.syncSpaceVisibility(cx);
     const bus = getBus();
     this.syncOpenLinkRequest(bus);
     const space = spaces().find((s) => s.active);
@@ -2109,7 +2367,7 @@ export default class FileViewer extends View {
             this.loadedSeqStamp = requested.seq;
             if (requested.anchor) this.openAnchor(requested.anchor, cx);
             if (!this.dirty) {
-              if (this.note) this.loadEntry(requested, cx, { bypassCache: true });
+              if (this.note && this.note !== "Saved") this.loadEntry(requested, cx, { bypassCache: true });
               else this.refreshCleanBufferFromDisk(cx);
             }
           }
@@ -2141,6 +2399,12 @@ export default class FileViewer extends View {
     const warnBanner = (this.confirmClose || this.pendingSwitch) && this.dirty;
     const savedFlash = !this.dirty && this.note === "Saved";
     const errorNote = this.note && this.note !== "Saved" ? this.note : null;
+    const extBanner = Boolean(this.externalChange && !this.externalChange.dismissed) || Boolean(errorNote);
+    const extMessage = this.externalChange && !this.externalChange.dismissed
+      ? (this.externalChange.kind === "deleted"
+        ? `${fileName} was deleted on disk`
+        : `${fileName} changed on disk`)
+      : errorNote;
 
     const fullPath = activeEntry ? joinPath(activeEntry.root, filePath, { windows: this.isWinEntry(activeEntry) }) : "";
     const fileLabel = h_flex().min_w(0).gap(6).items_center()
@@ -2154,10 +2418,14 @@ export default class FileViewer extends View {
       .on_click((_e, cx) => this.copyCurrentPath(fullPath, cx));
 
     return v_flex().id("file-viewer").size_full().min_h(0).overflow_hidden().text_color(t.foreground).text_size(13)
+      .when(Boolean(this.focusHandle), (el) => el.track_focus(this.focusHandle))
       .on_size_change(({ width }, cx) => { if (width !== this.viewerWidth) { this.viewerWidth = width; cx.notify(); } })
       .when(!bare, (el) => el.rounded(10).bg(t.background).border_1().border_color(t.border))
       .on_key_down((e, cx) => {
-        if (e.keystroke === "ctrl-s" || e.keystroke === "cmd-s") this.save(cx);
+        if (e.keystroke === "ctrl-s" || e.keystroke === "cmd-s") {
+          cx.stop_propagation();
+          this.save(cx);
+        }
       })
       .child(
         h_flex().h(bare ? 32 : 40).flex_none().px(12).gap(6).items_center()
@@ -2177,24 +2445,15 @@ export default class FileViewer extends View {
               )
           ))
           .when(!dirHint, (el) => el.child(div().flex_1()))
-          .when(Boolean(errorNote), (el) => el.child(div().flex_none().text_size(11.5).text_color(t.ansi1).child(errorNote)))
-          .when(Boolean(errorNote) && Boolean(this.loadedEntry), (el) =>
-            el.child(
-              div().id("viewer-reload-disk").size(24).flex_none().rounded(5).flex().items_center().justify_center().cursor_pointer()
-                .accessibility_label("Reload from disk")
-                .tooltip("Reload from disk (discards unsaved changes)")
-                .text_color(t.ansi1).hover((st) => st.bg(t.hover).text_color(t.foreground))
-                .on_click((_e, cx) => this.loadEntry(this.loadedEntry, cx, { bypassCache: true }))
-                .child(svg("mods/file-viewer/discard.svg").size(13.5).flex_none())
-            )
-          )
           .when(Boolean(filePath) && isMarkdown, (el) =>
             el.child(
               h_flex().gap(2).p(2).rounded(7).bg(t.raised).flex_none()
                 .child(modeIcon("viewer-mode-preview", "mode-preview", this.viewMode === "preview", "Preview (Read)", (_e, cx) => {
-                  this.commitActiveBlock();
+                  this.ensureParsedDoc();
+                  this.commitActiveBlock(cx);
                   this.sourceEditor?.blur();
                   this.viewMode = "preview";
+                  this.focusHandle?.focus();
                   cx.notify();
                 }))
                 .when(this.canEdit, (seg) =>
@@ -2258,6 +2517,41 @@ export default class FileViewer extends View {
           )
       )
       .child(div().h(1).w_full().flex_none().bg(t.border))
+      .when(extBanner, (el) =>
+        el.child(
+          h_flex().h(34).flex_none().px(12).gap(6).items_center().bg(t.raised).text_size(12)
+            .child(div().flex_1().min_w(0).truncate().text_color(t.ansi1).child(extMessage || "File changed on disk"))
+            .when(Boolean(this.externalChange && this.canEdit && this.dirty), (b) =>
+              b.child(
+                div().id("viewer-conflict-overwrite").size(24).flex_none().rounded(5).flex().items_center().justify_center().bg(t.accent).text_color(t.accent_foreground).cursor_pointer()
+                  .accessibility_label(this.externalChange?.kind === "deleted" ? "Recreate file with my changes" : "Overwrite disk file with my changes")
+                  .tooltip(this.externalChange?.kind === "deleted" ? "Recreate file with my changes" : "Overwrite disk file with mine")
+                  .on_click((_e, cx) => this.save(cx, null, { expectedOverride: this.externalChange?.diskText ?? null }))
+                  .child(svg("mods/file-viewer/save.svg").size(13.5).flex_none())
+              )
+            )
+            .when(Boolean(this.loadedEntry) && this.externalChange?.kind !== "deleted", (b) =>
+              b.child(
+                div().id("viewer-reload-disk").size(24).flex_none().rounded(5).flex().items_center().justify_center().bg(t.hover).text_color(t.ansi1).cursor_pointer()
+                  .accessibility_label("Reload from disk")
+                  .tooltip(this.dirty ? "Reload from disk (discards unsaved changes)" : "Reload from disk")
+                  .on_click((_e, cx) => this.loadEntry(this.loadedEntry, cx, { bypassCache: true }))
+                  .child(svg("mods/file-viewer/discard.svg").size(13.5).flex_none())
+              )
+            )
+            .child(
+              div().id("viewer-conflict-dismiss").size(24).flex_none().rounded(5).flex().items_center().justify_center().text_color(t.muted).hover((st) => st.bg(t.hover).text_color(t.foreground)).cursor_pointer()
+                .accessibility_label("Dismiss notice")
+                .tooltip("Dismiss")
+                .on_click((_e, cx) => {
+                  if (this.externalChange) this.externalChange.dismissed = true;
+                  if (this.note && this.note !== "Saved") this.note = null;
+                  cx.notify();
+                })
+                .child(svg("mods/file-viewer/close.svg").size(13.5).flex_none())
+            )
+        ).child(div().h(1).w_full().flex_none().bg(t.border))
+      )
       .when(Boolean(warnBanner), (el) =>
         el.child(
           h_flex().h(34).flex_none().px(12).gap(6).items_center().bg(t.raised).text_size(12)
@@ -2334,6 +2628,7 @@ export default class FileViewer extends View {
         if (this.viewMode === "preview") {
           mainPane = v_flex().id("viewer-md-scroll").flex_1().min_w(0).min_h(0).overflow_y_scrollbar().pl(22).pr(18).py(16).gap(10)
             .when(Boolean(this.previewScroll), (sc) => sc.track_scroll(this.previewScroll))
+            .on_click(() => this.focusHandle?.focus())
             // One direct child per Markdown block so `#heading` links can scroll to a block index.
             .children(this.renderMarkdownRows({ t, fontFamily, fontSize, cx, visual: false }));
         } else if (this.viewMode === "edit" && this.editStyle === "visual") {
@@ -2344,8 +2639,11 @@ export default class FileViewer extends View {
                 .when(Boolean(this.visualScroll), (sc) => sc.track_scroll(this.visualScroll))
                 .on_click((_e, cx) => {
                   if (this.activeBlock !== null) {
-                    this.commitActiveBlock();
+                    this.commitActiveBlock(cx);
+                    this.focusHandle?.focus();
                     cx.notify();
+                  } else {
+                    this.focusHandle?.focus();
                   }
                 })
                 .children(this.renderMarkdownRows({ t, fontFamily, fontSize, cx, visual: true }))

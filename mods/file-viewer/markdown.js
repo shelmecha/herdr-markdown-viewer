@@ -26,13 +26,28 @@ export const LINE = {
 export const MARKER = /^(\s*)(#{1,6} |- \[[ xX/!?>-]\] |[-*+] |\d+[.)] |> )?/;
 
 const DRIVE_RE = /^[a-zA-Z]:(?:[\\/]|$)/;
-const isWinStart = (raw) => DRIVE_RE.test(raw) || /^\\\\/.test(raw);
-const isWinLike = (raw) => isWinStart(raw) || /^\/\/[^/]/.test(raw);
+const VERBATIM_UNC_RE = /^(?:\\\\\?\\UNC\\|\/\/\?\/UNC\/)/i;
+const VERBATIM_DRIVE_RE = /^(?:\\\\\?\\|\/\/\?\/)(?=[a-zA-Z]:[\\/])/i;
+const stripVerbatimPrefix = (raw) => {
+  if (VERBATIM_UNC_RE.test(raw)) return "//" + raw.slice(8);
+  if (VERBATIM_DRIVE_RE.test(raw)) return raw.slice(4);
+  return raw;
+};
+const isWinStart = (raw) => {
+  const s = stripVerbatimPrefix(raw);
+  return DRIVE_RE.test(s) || /^\\\\/.test(s);
+};
+const isWinLike = (raw) => {
+  const s = stripVerbatimPrefix(raw);
+  return DRIVE_RE.test(s) || /^\\\\/.test(s) || /^\/\/[^/]/.test(s);
+};
 
 // Windows paths use "\" or "/" and compare case-insensitively; POSIX paths stay literal.
 export function normSlash(p, { windows = null } = {}) {
-  const raw = String(p ?? "");
-  const win = windows ?? (isWinStart(raw) || (!raw.startsWith("/") && raw.includes("\\")));
+  let raw = String(p ?? "");
+  const hasVerbatim = VERBATIM_UNC_RE.test(raw) || VERBATIM_DRIVE_RE.test(raw);
+  const win = windows ?? (hasVerbatim || isWinStart(raw) || (!raw.startsWith("/") && raw.includes("\\")));
+  if (win && hasVerbatim) raw = stripVerbatimPrefix(raw);
   if (win) return raw.replace(/\\/g, "/");
   // POSIX treats leading "//" (any run of slashes) as "/"; only an explicit `windows: false` collapses it.
   return windows === false ? raw.replace(/^\/{2,}/, "/") : raw;
@@ -41,7 +56,8 @@ export function normSlash(p, { windows = null } = {}) {
 export function normKey(p, opts = {}) {
   const raw = String(p ?? "");
   const win = opts.windows ?? isWinLike(raw);
-  const clean = normSlash(raw, { windows: win });
+  let clean = normSlash(raw, { windows: win });
+  if (clean.length > 1 && !/^[a-zA-Z]:\/+$/.test(clean)) clean = clean.replace(/\/+$/, "");
   return (typeof opts.caseInsensitive === "boolean" ? opts.caseInsensitive : win) ? clean.toLowerCase() : clean;
 }
 
@@ -243,7 +259,7 @@ function pairLines(orig, next) {
 // Re-apply line endings to LF text. Mixed files keep each untouched line's original
 // terminator; edited or inserted lines use the file's dominant ending.
 export function restoreEol(lfText, eolSpec, originalRawText = null) {
-  const text = lfText ?? "";
+  const text = toLF(lfText ?? "");
   let spec = eolSpec;
   if ((spec === "\r\n" || spec === "\n") && typeof originalRawText === "string") {
     const detected = detectEol(originalRawText);
@@ -781,12 +797,23 @@ export function parseMarkdownBlocks(text, { frontmatter = true } = {}) {
   const isListItem = (l) => /^\s*(?:[-*+]|\d+[.)])\s+/.test(l);
   const isSetextUnderline = (l) => /^ {0,3}(?:=+|-+)\s*$/.test(l);
   const isTableSep = (l) => /^ {0,3}\|?[\s:|-]+\|[\s:|-]*$/.test(l) && l.includes("-");
+  const mathDelims = text.includes("$$") ? [] : null;
+  if (mathDelims) {
+    for (let idx = 0; idx < lines.length; idx++) {
+      if (MATH_DELIMITER.test(lines[idx])) mathDelims.push(idx);
+    }
+  }
   const mathEnd = (start) => {
+    if (!mathDelims || !lines[start].includes("$$")) return -1;
     const opener = DISPLAY_MATH.exec(lines[start]);
     if (!opener) return -1;
     if (opener[1] !== undefined) return start;
-    for (let j = start + 1; j < lines.length; j++) if (MATH_DELIMITER.test(lines[j])) return j;
-    return -1;
+    let lo = 0, hi = mathDelims.length;
+    while (lo < hi) {
+      const mid = (lo + hi) >> 1;
+      if (mathDelims[mid] <= start) lo = mid + 1; else hi = mid;
+    }
+    return lo < mathDelims.length ? mathDelims[lo] : -1;
   };
   const isFootnoteContinuation = (l) => /^(?: {4}|\t)/.test(l) && l.trim() !== "";
 
@@ -796,6 +823,7 @@ export function parseMarkdownBlocks(text, { frontmatter = true } = {}) {
     let kind = "paragraph";
     const line = lines[i];
 
+    let mEnd = -1;
     if (frontmatter && i === 0 && line.trim() === "---") {
       let j = i + 1;
       while (j < lines.length && lines[j].trim() !== "---" && lines[j].trim() !== "...") j++;
@@ -813,9 +841,9 @@ export function parseMarkdownBlocks(text, { frontmatter = true } = {}) {
       while (j < lines.length && !closeRe.test(lines[j])) j++;
       kind = "code";
       bEnd = Math.min(j, lines.length - 1);
-    } else if (mathEnd(i) >= i) {
+    } else if ((mEnd = mathEnd(i)) >= i) {
       kind = "math";
-      bEnd = mathEnd(i);
+      bEnd = mEnd;
     } else if (FOOTNOTE_DEFINITION.test(line)) {
       kind = "footnote";
       for (let j = i + 1; j < lines.length; j++) {
@@ -1057,14 +1085,38 @@ function visitExtendedText(text, plain, comment, code) {
 const unchanged = (text) => text;
 
 export function stripExtendedComments(raw, { preserveOffsets = false } = {}) {
-  return visitExtendedText(String(raw ?? ""), unchanged, (comment) => preserveOffsets
+  const s = String(raw ?? "");
+  if (!s.includes("%%")) return s;
+  return visitExtendedText(s, unchanged, (comment) => preserveOffsets
     ? comment.replace(/[^\r\n]/g, "\0")
     : "", unchanged);
 }
 
-export function extractFootnoteDefinitions(text, { commentsStripped = false } = {}) {
+export function extractFootnoteDefinitions(text, { commentsStripped = false, parsedDoc = null } = {}) {
+  const rawText = String(text ?? "");
+  if (!rawText.includes("[^")) return new Map();
   const definitions = new Map();
-  const source = (commentsStripped ? text : stripExtendedComments(text, { preserveOffsets: true })).replaceAll("\0", "");
+  const addFootnote = (rawBlock) => {
+    const [line, ...continuation] = toLF(rawBlock).split("\n");
+    const [, id, body] = FOOTNOTE_DEFINITION.exec(line);
+    if (!definitions.has(id)) definitions.set(id, [body, ...continuation.map((l) => l.replace(/^(?: {4}|\t)/, ""))].join("\n").trim());
+  };
+  if (commentsStripped && parsedDoc && !rawText.includes("\0")) {
+    const walkBlocks = (blocks) => {
+      for (const block of blocks) {
+        if (block.kind === "footnote") addFootnote(block.raw);
+        else if (block.kind === "quote") {
+          const callout = parseCalloutBlock(block.raw);
+          if (callout && callout.body.includes("[^")) {
+            walkBlocks(parseMarkdownBlocks(callout.body, { frontmatter: false }).blocks);
+          }
+        }
+      }
+    };
+    walkBlocks(parsedDoc.blocks ?? []);
+    return definitions;
+  }
+  const source = (commentsStripped ? rawText : stripExtendedComments(rawText, { preserveOffsets: true })).replaceAll("\0", "");
   const collect = (raw, frontmatter) => {
     const fences = fencedRanges(raw);
     const doc = parseMarkdownBlocks(raw, { frontmatter });
@@ -1072,12 +1124,10 @@ export function extractFootnoteDefinitions(text, { commentsStripped = false } = 
     for (const block of doc.blocks) {
       while (fences[fence]?.[1] <= offset) fence++;
       if (block.kind === "footnote" && !(fences[fence]?.[0] <= offset)) {
-        const [line, ...continuation] = toLF(block.raw).split("\n");
-        const [, id, body] = FOOTNOTE_DEFINITION.exec(line);
-        if (!definitions.has(id)) definitions.set(id, [body, ...continuation.map((l) => l.replace(/^(?: {4}|\t)/, ""))].join("\n").trim());
+        addFootnote(block.raw);
       } else if (block.kind === "quote") {
         const callout = parseCalloutBlock(block.raw);
-        if (callout) collect(callout.body, false);
+        if (callout && callout.body.includes("[^")) collect(callout.body, false);
       }
       offset += block.raw.length + block.sep.length;
     }
@@ -1179,7 +1229,12 @@ function transformInlineText(text, footnotes) {
 }
 
 export function transformExtendedMarkdown(raw, { footnotes } = {}) {
-  return visitExtendedText(String(raw ?? ""), (text) => transformInlineText(text, footnotes), () => "", unchanged);
+  const s = String(raw ?? "");
+  if (!s.includes("%%") && !s.includes("[[") && !s.includes("==") && !s.includes("$")
+    && (!s.includes("[^") || (footnotes && footnotes.size === 0))) {
+    return s;
+  }
+  return visitExtendedText(s, (text) => transformInlineText(text, footnotes), () => "", unchanged);
 }
 
 // Per-line flags for fenced code inside a list block (fence lines and their body are not tasks).

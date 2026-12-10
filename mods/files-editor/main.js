@@ -583,8 +583,9 @@ export default class Files extends View {
             } else {
               for (const changed of paths) {
                 const nc = normKey(changed);
+                const prefix = nc.endsWith("/") ? nc : nc + "/";
                 for (const k of [...bus.cache.keys()]) {
-                  if (k.endsWith(`|${nc}`)) cacheDrop(bus, k);
+                  if (k.endsWith(`|${nc}`) || k.includes(`|${prefix}`)) cacheDrop(bus, k);
                 }
               }
             }

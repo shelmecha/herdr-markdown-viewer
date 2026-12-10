@@ -25,11 +25,13 @@ export function extractMermaidSource(blockRaw) {
 /** Collects strict single-line CommonMark `[id]: url "title"` definitions outside fenced code blocks.
  *  A definition cannot interrupt a paragraph (CommonMark §4.7). */
 export function extractLinkDefinitions(markdownText) {
+  const s = String(markdownText ?? "");
+  if (!s.includes("]:")) return "";
   const out = [];
   let fence = null;
   let canStartDef = true;
   let prevParagraph = false;
-  for (const l of String(markdownText ?? "").replace(/\r\n?/g, "\n").split("\n")) {
+  for (const l of s.replace(/\r\n?/g, "\n").split("\n")) {
     const fm = FENCE_LINE_RE.exec(l);
     if (fence) {
       if (fm && fm[1][0] === fence.ch && fm[1].length >= fence.len && /^\s*$/.test(l.trim().slice(fm[1].length))) { fence = null; canStartDef = true; prevParagraph = false; }

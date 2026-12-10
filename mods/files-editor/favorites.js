@@ -4,9 +4,22 @@
 // POSIX paths (local Linux/WSL or any remote `on` machine) are kept literal and case-sensitive.
 
 const DRIVE_RE = /^[a-zA-Z]:(?:[\\/]|$)/;
+const VERBATIM_UNC_RE = /^(?:\\\\\?\\UNC\\|\/\/\?\/UNC\/)/i;
+const VERBATIM_DRIVE_RE = /^(?:\\\\\?\\|\/\/\?\/)(?=[a-zA-Z]:[\\/])/i;
+const stripVerbatimPrefix = (raw) => {
+  if (VERBATIM_UNC_RE.test(raw)) return "//" + raw.slice(8);
+  if (VERBATIM_DRIVE_RE.test(raw)) return raw.slice(4);
+  return raw;
+};
 
-const isDriveOrUncBackslash = (raw) => DRIVE_RE.test(raw) || /^\\\\/.test(raw);
-const isWinLike = (raw) => isDriveOrUncBackslash(raw) || /^\/\/[^/]/.test(raw);
+const isDriveOrUncBackslash = (raw) => {
+  const s = stripVerbatimPrefix(raw);
+  return DRIVE_RE.test(s) || /^\\\\/.test(s);
+};
+const isWinLike = (raw) => {
+  const s = stripVerbatimPrefix(raw);
+  return DRIVE_RE.test(s) || /^\\\\/.test(s) || /^\/\/[^/]/.test(s);
+};
 
 export function isWindowsTarget(path = "", { on = null, platform = "windows", wsl = false } = {}) {
   const raw = String(path ?? "");
@@ -17,8 +30,10 @@ export function isWindowsTarget(path = "", { on = null, platform = "windows", ws
 }
 
 export function normSlash(path, { windows = null } = {}) {
-  const raw = String(path ?? "");
-  const win = windows ?? (isDriveOrUncBackslash(raw) || (!raw.startsWith("/") && raw.includes("\\")));
+  let raw = String(path ?? "");
+  const hasVerbatim = VERBATIM_UNC_RE.test(raw) || VERBATIM_DRIVE_RE.test(raw);
+  const win = windows ?? (hasVerbatim || isDriveOrUncBackslash(raw) || (!raw.startsWith("/") && raw.includes("\\")));
+  if (win && hasVerbatim) raw = stripVerbatimPrefix(raw);
   let clean = win ? raw.replace(/\\/g, "/") : raw;
   // POSIX treats a leading "//" (any run of slashes) as "/", never as a UNC share.
   if (windows === false) clean = clean.replace(/^\/{2,}/, "/");

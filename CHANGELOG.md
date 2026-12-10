@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.3.1 — 2026-12-10
+
+### Fixed
+- **QuickJS `interrupted` render timeout (`mods/file-viewer`):** Added fast paths for comment, footnote, link-definition, and extended-markdown scans, O(N) pre-indexed `$$` matching in `parseMarkdownBlocks`, memoized per-block `markdownPresentation` and `extractOutlineTree` caches, lazy Source-mode block parsing, async loading for >16 KB cached files, and off-render async Mermaid compilation.
+- **External disk-modification & cache reliability (`mods/file-viewer`, `mods/files-editor`):** Accumulated watch events in a `Set` instead of overwriting, kept `watchOpenFileDir` alive across transient errors/reclaims, added window-refocus disk checks, evicted child cache keys on directory watch events in `Files`, stripped Windows `\\?\` / `\\?\UNC\` prefixes and trailing slashes in `normSlash`/`normKey`, auto-reloaded clean Visual blocks on commit, and added a non-clipping conflict banner with **Overwrite / Recreate**, **Reload**, and **Dismiss**.
+- **Saving & `Ctrl+S` fixes (`mods/file-viewer`):** Attached a `focusHandle` (`track_focus`) to `#file-viewer` so `Ctrl+S`/`Cmd+S` works in Preview and Visual modes outside active editors, normalized pasted `\r\n` in `restoreEol` to prevent `\r\r\n`, separated disk conflicts from real I/O errors, queued `afterSave` during in-flight saves, and preserved Edit mode when re-clicking a cleanly saved file.
+
 ## 0.3.0 — 2026-12-09
 
 ### Added
