@@ -128,3 +128,26 @@ test("a quoted row that crosses a page boundary is held back and joined on the n
   assert.equal(parseDelimitedPage("id,note\n1,a\n", { more: true }).next.pending, "");
   assert.equal(parseDelimitedPage(first, { more: false }).rows.length, 2);
 });
+
+test("parseTablePage joins a row cut by a page boundary and keeps row numbers continuous", async () => {
+  const { parseTablePage } = await import("../mods/file-viewer/data.js");
+  // 9 physical lines in pages of 3: the row with id 2 spans lines 3 and 4.
+  const lines = ["id,name", "1,Ana", '2,"two', 'lines"', "3,Cy", "4,Di", "5,Ed", "6,Flo", "7,Gus"];
+  const pageText = (first, last) => lines.slice(first - 1, last).join("\n") + "\n";
+  const one = parseTablePage(pageText(1, 3), { first: 1, more: true });
+  assert.deepEqual(one.rows, [["1", "Ana"]]);
+  assert.equal(one.before, 0);
+  assert.deepEqual(one.next, { pending: '2,"two\n', rows: 1 });
+  const head = { header: one.header, delimiter: one.delimiter };
+  const two = parseTablePage(pageText(4, 6), { first: 4, more: true, head, held: one.next });
+  assert.deepEqual(two.header, ["id", "name"]);
+  assert.deepEqual(two.rows, [["2", "two\nlines"], ["3", "Cy"], ["4", "Di"]]);
+  assert.equal(two.before, 1);
+  const three = parseTablePage(pageText(7, 9), { first: 7, more: false, head, held: two.next });
+  assert.deepEqual(three.rows, [["5", "Ed"], ["6", "Flo"], ["7", "Gus"]]);
+  // Row numbers follow rows (id 5 is row 5), not physical lines (line 7 would give 6).
+  assert.equal(three.before, 4);
+  assert.equal(three.next, null);
+  // With nothing held (page opened without the page before it), numbers fall back to the line count.
+  assert.equal(parseTablePage(pageText(7, 9), { first: 7, head }).before, 5);
+});

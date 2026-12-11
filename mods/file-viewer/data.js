@@ -161,6 +161,20 @@ export function parseDelimitedPage(text, { delimiter, cursor, more = false } = {
     next: { header, delimiter, pending, offset: offset + count } };
 }
 
+// One page of a paged table. `head` is the first page's header and delimiter; `held` is what the
+// page before left behind: the start of a row cut by the page boundary and the count of rows so far.
+// Row numbers count rows, not lines, so a quoted line break on an earlier page does not shift them.
+export function parseTablePage(text, { first = 1, more = false, head = null, held = null, delimiter } = {}) {
+  const before = head ? held?.rows ?? first - 2 : 0;
+  const parse = (hold) => parseDelimitedPage(text, head
+    ? { cursor: { ...head, pending: held?.pending ?? "", offset: before }, more: hold } : { delimiter, more: hold });
+  let part = parse(more);
+  // An unclosed quote would hold back the rest of the file; show such a page as it is.
+  if (part.next.pending.length > 262144) part = parse(false);
+  return { header: part.header, rows: part.rows, delimiter: part.delimiter, truncated: part.truncated, before,
+    next: more ? { pending: part.next.pending, rows: part.next.offset } : null };
+}
+
 function joined(value) {
   return Array.isArray(value) ? value.join("") : typeof value === "string" ? value : "";
 }

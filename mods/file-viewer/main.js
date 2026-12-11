@@ -39,7 +39,7 @@ import {
 import * as fs from "fs/promises";
 import { extractMermaidSource, extractLinkDefinitions, withLinkDefs, fnv1aHex, toggleBoundedSet, deriveMermaidPalette, fade, mermaidCacheKey, scaleSvgForDisplay, compileMermaidSvg } from "./mermaid.js";
 
-import { dataKind, stripBom, splitJsonlLines, parseRecord, summarizeRecord, prettyJson, parseDelimitedPage, notebookToMarkdown, filterRecords } from "./data.js";
+import { dataKind, stripBom, splitJsonlLines, parseRecord, summarizeRecord, prettyJson, parseTablePage, notebookToMarkdown, filterRecords } from "./data.js";
 
 const PAGE_LINES = 1000;
 const numberLabel = (n) => String(n).replace(/\B(?=(\d{3})+(?!\d))/g, ",");
@@ -2572,15 +2572,10 @@ export default class FileViewer extends View {
       // A quoted field can hold a line break, so a row can start on one page and end on the next.
       // The unfinished row is held back here and put before the next page's text.
       const more = Boolean(page) && !page.whole && page.last < page.total;
-      const carry = head ? this.tableCarry.get(first) ?? "" : "";
-      const parse = (hold) => parseDelimitedPage(text, head
-        ? { cursor: { ...head, pending: carry, offset: 0 }, more: hold } : { delimiter, more: hold });
-      let part = parse(more);
-      // An unclosed quote would hold back the rest of the file; show such a page as it is.
-      if (part.next.pending.length > 262144) part = parse(false);
-      if (more) this.tableCarry.set(page.last + 1, part.next.pending);
+      const part = parseTablePage(text, { first, more, head, held: head ? this.tableCarry.get(first) : null, delimiter });
+      if (part.next) this.tableCarry.set(page.last + 1, part.next);
       data.table = { header: part.header, rows: part.rows, delimiter: part.delimiter, truncated: part.truncated };
-      data.rowOffset = first > 1 ? first - 2 - (carry.split("\n").length - 1) : 0;
+      data.rowOffset = part.before;
       if (first === 1) this.tableHead = { header: part.header, delimiter: part.delimiter };
       const { header, rows } = data.table;
       const sample = rows.slice(0, 200);
