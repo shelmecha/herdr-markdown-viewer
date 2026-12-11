@@ -171,7 +171,9 @@ export function parseTablePage(text, { first = 1, more = false, head = null, hel
   let part = parse(more);
   // An unclosed quote would hold back the rest of the file; show such a page as it is.
   if (part.next.pending.length > 262144) part = parse(false);
+  // `head.header` stays null while a quoted header row is still open at the end of the page.
   return { header: part.header, rows: part.rows, delimiter: part.delimiter, truncated: part.truncated, before,
+    head: { header: part.next.header, delimiter: part.delimiter },
     next: more ? { pending: part.next.pending, rows: part.next.offset } : null };
 }
 

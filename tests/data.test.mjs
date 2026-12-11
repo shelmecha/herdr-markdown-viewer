@@ -151,3 +151,18 @@ test("parseTablePage joins a row cut by a page boundary and keeps row numbers co
   // With nothing held (page opened without the page before it), numbers fall back to the line count.
   assert.equal(parseTablePage(pageText(7, 9), { first: 7, head }).before, 5);
 });
+
+test("parseTablePage keeps a quoted header that crosses a page boundary as the header", async () => {
+  const { parseTablePage } = await import("../mods/file-viewer/data.js");
+  const one = parseTablePage('"id\n', { first: 1, more: true });
+  assert.equal(one.head.header, null);
+  assert.deepEqual(one.rows, []);
+  const two = parseTablePage('x",name\n', { first: 2, more: true, head: one.head, held: one.next });
+  assert.deepEqual(two.header, ["id\nx", "name"]);
+  assert.deepEqual(two.head.header, ["id\nx", "name"]);
+  assert.deepEqual(two.rows, []);
+  const three = parseTablePage("1,Ana\n", { first: 3, head: two.head, held: two.next });
+  assert.deepEqual(three.header, ["id\nx", "name"]);
+  assert.deepEqual(three.rows, [["1", "Ana"]]);
+  assert.equal(three.before, 0);
+});

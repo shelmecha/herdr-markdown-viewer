@@ -2576,7 +2576,7 @@ export default class FileViewer extends View {
       if (part.next) this.tableCarry.set(page.last + 1, part.next);
       data.table = { header: part.header, rows: part.rows, delimiter: part.delimiter, truncated: part.truncated };
       data.rowOffset = part.before;
-      if (first === 1) this.tableHead = { header: part.header, delimiter: part.delimiter };
+      if (first === 1 || !this.tableHead?.header) this.tableHead = part.head;
       const { header, rows } = data.table;
       const sample = rows.slice(0, 200);
       const columns = rows.reduce((n, row) => Math.max(n, row.length), header.length);
@@ -2787,7 +2787,7 @@ export default class FileViewer extends View {
     // Cells stretch to the row height so the column lines join from row to row.
     const row = (fields, index) => h_flex().w(width).h(28).flex_none().items_stretch().font_family("monospace").text_size(12)
       .line_height("27px").border_b_1().border_color(t.border).when(index < 0, el => el.bg(t.raised))
-      .child(div().w(gutter).pr(6).flex_none().border_r_1().border_color(t.border).text_right().text_color(t.dim).child(index < 0 ? "" : String(offset + index + 1)))
+      .child(div().w(gutter).pr(8).flex_none().border_r_1().border_color(t.border).text_right().text_color(t.dim).child(index < 0 ? "" : String(offset + index + 1)))
       .children(data.columns.map((col, i) => div().w(col.width).px(8).flex_none().border_r_1().border_color(t.border).truncate()
         .when(col.numeric, cell => cell.text_right()).tooltip(fields[i] ?? "").child((fields[i] ?? "").replace(/\r?\n/g, " "))));
     return v_flex().flex_1().min_h(0)
