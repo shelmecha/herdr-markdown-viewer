@@ -3,11 +3,11 @@
   "link_handlers": [
     {
       "kind": "file",
-      "pattern": "(?i)\\.(md|markdown|mdx|mdc|jsonl|ndjson|ipynb|csv|tsv)(?:$|[:#?(])"
+      "pattern": "(?i)\\.(md|markdown|mdx|mdc|qmd|rmd|jsonl|ndjson|ipynb|csv|tsv|tab|psv|svg|png|jpe?g|gif|webp|bmp|ico|tiff?|avif|pdf|xlsx|xlsm|docx|pptx|parquet|zip|jar|whl|tar|tgz|[a-z0-9]+\\.gz)(?:$|[:#?(])"
     },
     {
       "kind": "url",
-      "pattern": "(?i)^(?:vscode|cursor)://file/.*\\.(md|markdown|mdx|mdc|jsonl|ndjson|ipynb|csv|tsv)(?:$|[:#?(])"
+      "pattern": "(?i)^(?:vscode|cursor)://file/.*\\.(md|markdown|mdx|mdc|qmd|rmd|jsonl|ndjson|ipynb|csv|tsv|tab|psv|svg|png|jpe?g|gif|webp|bmp|ico|tiff?|avif|pdf|xlsx|xlsm|docx|pptx|parquet|zip|jar|whl|tar|tgz|[a-z0-9]+\\.gz)(?:$|[:#?(])"
     }
   ],
   "palette": [

@@ -7,7 +7,8 @@ import {
 
 test("data kinds follow the final extension, case independently", () => {
   for (const [kind, extensions] of Object.entries({
-    jsonl: ["jsonl", "ndjson"], json: ["json", "geojson"], table: ["csv", "tsv"], notebook: ["ipynb"],
+    jsonl: ["jsonl", "ndjson"], json: ["json", "geojson", "topojson", "jsonld", "har", "webmanifest", "map"],
+    table: ["csv", "tsv", "tab", "psv"], notebook: ["ipynb"], svg: ["svg"],
   })) {
     for (const ext of extensions) assert.equal(dataKind("fixtures/file." + ext.toUpperCase()), kind);
   }

@@ -1,7 +1,7 @@
 // Side-by-side Markdown & code viewer with icon-driven Preview, Visual (Live Preview), and Source modes.
 import { View, div, svg, image } from "gpui-kit";
 import { v_flex, h_flex, Editor, EditorState, Input, InputState, TextView, ScrollHandle, VirtualListScrollHandle, v_virtual_list, Scrollbar } from "gpui-base";
-import { appHome, home, spaces, panes, focused, checking, hc, readTextFile, writeTextFile, watchFolder, theme, settings, window, props, layout, shared, setShared, run, nextCommand } from "herdr";
+import { appHome, home, spaces, panes, focused, checking, hc, readTextFile, writeTextFile, watchFolder, theme, settings, window, props, layout, shared, setShared, run, nextCommand, exec } from "herdr";
 import {
   MD_RE,
   TASK_LINE_RE,
@@ -37,9 +37,13 @@ import {
   collectParentIds,
 } from "./markdown.js";
 import * as fs from "fs/promises";
+import * as zlib from "zlib";
+import * as crypto from "crypto";
 import { extractMermaidSource, extractLinkDefinitions, withLinkDefs, fnv1aHex, toggleBoundedSet, deriveMermaidPalette, fade, mermaidCacheKey, scaleSvgForDisplay, compileMermaidSvg } from "./mermaid.js";
 
 import { dataKind, stripBom, splitJsonlLines, parseRecord, summarizeRecord, prettyJson, parseTablePage, notebookToMarkdown, filterRecords } from "./data.js";
+import { binaryKind, gzInnerPath, sizeLabel, decodeText, readZip, readTar, archiveTable, openWorkbook, sheetTable, docxToMarkdown, pptxToMarkdown, imageInfo, svgSize, fitBox, parsePdfInfo, icoToPng } from "./formats.js";
+import { openParquet, formatCell } from "./parquet.js";
 
 const PAGE_LINES = 1000;
 const numberLabel = (n) => String(n).replace(/\B(?=(\d{3})+(?!\d))/g, ",");
@@ -55,7 +59,130 @@ const LANG = {
   toml: "yaml", jsonc: "json", jsonl: "json", ndjson: "json", geojson: "json", ipynb: "json", yml: "yaml", svelte: "html", vue: "html",
   md: "markdown", markdown: "markdown", mdx: "markdown", mdc: "markdown",
   ps1: "sh", psm1: "sh", bash: "sh", zsh: "sh",
+  qmd: "markdown", rmd: "markdown", svg: "html", topojson: "json", jsonld: "json", har: "json", webmanifest: "json", map: "json",
 };
+
+// ---------- Binary previews: images, PDF, Office, Parquet, archives, .gz ----------
+
+const MB = 1024 * 1024;
+const BLOB_LIMIT = { image: 64 * MB, sheet: 64 * MB, document: 64 * MB, slides: 64 * MB, parquet: 256 * MB, archive: 256 * MB, gzip: 64 * MB };
+const PARQUET_PAGE = 500;
+const PREVIEW_MAX = 48;
+const IMAGE_EXT = { PNG: "png", JPEG: "jpg", GIF: "gif", WebP: "webp", BMP: "bmp", TIFF: "tiff" };
+// The host's zlib and crypto take an ArrayBuffer; a Uint8Array view reads as empty.
+const toAB = (u8) => u8.buffer.slice(u8.byteOffset, u8.byteOffset + u8.byteLength);
+const inflateRaw = (u8) => new Uint8Array(zlib.inflateRawSync(toAB(u8)));
+const deflate = (u8) => new Uint8Array(zlib.deflateSync(toAB(u8)));
+const sha1 = (text) => crypto.createHash("sha1").update(text).digest("hex");
+const viewerFail = (message) => Object.assign(new Error(message), { viewerMessage: message });
+// `.gz` of a text file reads as that text file; every other binary kind has its own preview.
+const blobKind = (path) => { const kind = binaryKind(path); return kind === "gzip" ? null : kind; };
+const textPath = (path) => gzInnerPath(path) ?? path;
+const textKind = (path) => blobKind(path) ? null : dataKind(textPath(path));
+const isDataPath = (path) => Boolean(binaryKind(path) || dataKind(path));
+const previewDir = () => appHome().replace(/\\/g, "/") + "/data/file-viewer/preview";
+const nativePath = (path, win) => win ? path.replace(/\//g, "\\") : path;
+
+function gunzip(bytes, limit) {
+  try {
+    const out = zlib.gunzipSync(toAB(bytes), { maxOutputLength: limit });
+    return out instanceof Uint8Array ? out : new Uint8Array(out);
+  } catch (error) {
+    throw viewerFail(/larger than/i.test(String(error?.message)) ? "Unpacked file is larger than " + sizeLabel(limit) : "Not a gzip file, or the file is damaged");
+  }
+}
+
+// Size and a change stamp without `fs.stat`: `dir` on Windows, `ls` elsewhere. Null when missing.
+async function fileStamp(path, win) {
+  if (win) {
+    const r = await exec("cmd", ["/d", "/c", "dir", "/-c", "/a-d", nativePath(path, true)]);
+    if (r.code !== 0) {
+      if (/File Not Found|cannot find/i.test(r.stderr + r.stdout)) return null;
+      throw viewerFail("Cannot read this file");
+    }
+    const size = Number(/^\s+1\s+\S.*?\s(\d+)\s+\S+\s*$/m.exec(r.stdout)?.[1]);
+    if (!Number.isFinite(size)) throw viewerFail("Cannot read this file");
+    const stamp = r.stdout.split(/\r?\n/).filter((line) => /^\S/.test(line) && line.includes(" " + size + " ")).join("|");
+    return { size, stamp: stamp || String(size) };
+  }
+  const r = await exec("ls", ["-lnd", "--", path]);
+  if (r.code !== 0) {
+    if (/No such file/i.test(r.stderr)) return null;
+    throw viewerFail("Cannot read this file");
+  }
+  const line = r.stdout.trim().split("\n")[0] ?? "";
+  const size = Number(line.split(/\s+/)[4]);
+  if (!Number.isFinite(size)) throw viewerFail("Cannot read this file");
+  return { size, stamp: line };
+}
+
+// `fs.readFile` reads inside the home folder only; other local files are copied into app data first.
+async function readBytes(path, win) {
+  try {
+    return await fs.readFile(path);
+  } catch (error) {
+    const message = String(error?.message ?? error);
+    if (/os error 2|cannot find the file|no such file/i.test(message)) throw viewerFail("This file is no longer available");
+    if (!/outside every granted read root/i.test(message)) throw error;
+  }
+  const dir = previewDir();
+  await fs.mkdir(dir, { recursive: true });
+  const copy = dir + "/copy-" + Date.now().toString(36) + Math.random().toString(36).slice(2, 8) + ".bin";
+  try {
+    const r = win
+      ? await exec("cmd", ["/d", "/c", "copy", "/b", "/y", nativePath(path, true), nativePath(copy, true)])
+      : await exec("cp", ["-f", "--", path, copy]);
+    if (r.code !== 0) throw viewerFail(/cannot find|no such file/i.test(r.stdout + r.stderr) ? "This file is no longer available" : "Cannot read this file");
+    return await fs.readFile(copy);
+  } finally {
+    try { await fs.unlink(copy); } catch {}
+  }
+}
+
+// Drawn images live in app data (the host draws app-relative paths only). Keep the newest few.
+async function touchPreview(name) {
+  const dir = previewDir();
+  let lru = [];
+  try {
+    const parsed = JSON.parse(localStorage.getItem("previewLru") ?? "[]");
+    if (Array.isArray(parsed)) lru = parsed.filter((x) => typeof x === "string");
+  } catch {}
+  lru = lru.filter((x) => x !== name);
+  lru.push(name);
+  try {
+    const names = (await fs.readdir(dir)).filter((n) => /^[0-9a-f]{40}(?:-[a-z0-9]+)?\.[a-z]+$/.test(n));
+    if (names.length > PREVIEW_MAX) {
+      const rank = new Map(lru.map((n, i) => [n, i]));
+      const victims = names.filter((n) => n !== name).sort((a, b) => (rank.get(a) ?? -1) - (rank.get(b) ?? -1));
+      for (const victim of victims.slice(0, names.length - PREVIEW_MAX)) {
+        try { await fs.unlink(dir + "/" + victim); } catch {}
+        lru = lru.filter((x) => x !== victim);
+      }
+    }
+  } catch {}
+  if (lru.length > PREVIEW_MAX * 2) lru = lru.slice(-PREVIEW_MAX);
+  try { localStorage.setItem("previewLru", JSON.stringify(lru)); } catch {}
+}
+
+async function writePreview(name, content) {
+  const dir = previewDir();
+  await fs.mkdir(dir, { recursive: true });
+  if (!(await fs.exists(dir + "/" + name))) await fs.writeFile(dir + "/" + name, content);
+  await touchPreview(name);
+  return "data/file-viewer/preview/" + name;
+}
+
+// Column widths and number alignment from the first 200 rows.
+function tableColumns(header, rows) {
+  const sample = rows.slice(0, 200);
+  const columns = rows.reduce((n, row) => Math.max(n, row.length), header.length);
+  return Array.from({ length: columns }, (_, i) => {
+    const values = sample.map(row => row[i] ?? "");
+    const filled = values.filter(v => v.trim());
+    const width = Math.max(6, Math.min(40, Math.max((header[i] ?? "").length, ...values.map(v => v.length))));
+    return { width: width * 8 + 16, numeric: filled.length > 0 && filled.every(v => /^[+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?$/i.test(v.trim())) };
+  });
+}
 
 // All-icon Lucide Markdown formatting toolbar: [kind, tooltip, svgName, iconSize].
 const TOOLS = [
@@ -245,6 +372,8 @@ export default class FileViewer extends View {
     this.splitHeight = 0;
     this.recordScrollPending = false;
     this.viewerWidth = null;
+    this.viewerHeight = null;
+    this.blobStamp = null;
     this.mermaidSourceOpen = new Set();
     this.mermaidZoomActual = new Set();
     this.calloutFoldState = new Map();
@@ -491,6 +620,11 @@ export default class FileViewer extends View {
           return np === full || np === rootNorm || np === dirNorm;
         });
         if (!hit) continue;
+        if (binaryKind(entryBefore.path)) {
+          // A folder event may be about another file: reload only when this file's stamp changed.
+          this.refreshBlob(cx, paths.some((p) => normKey(p, caseOpts) === full));
+          continue;
+        }
         try {
           const fresh = await readTextFile(fullPath, { on: null });
           if (!this.alive || this.loadSeq !== seqBefore || this.loadedKey !== keyBefore || this.refreshToken !== myRefresh) continue;
@@ -532,6 +666,7 @@ export default class FileViewer extends View {
 
   checkDiskChangeWhileEditing(cx) {
     if (!this.loadedEntry || this.page || this.loading || checking()) return;
+    if (binaryKind(this.loadedEntry.path)) return this.refreshBlob(cx, false);
     const entry = this.loadedEntry, seqBefore = this.loadSeq, keyBefore = this.loadedKey;
     const myRefresh = ++this.refreshToken, epochBefore = getBus().watchEpoch;
     const fullPath = joinPath(entry.root, entry.path, { windows: this.isWinEntry(entry) });
@@ -626,6 +761,7 @@ export default class FileViewer extends View {
 
   refreshCleanBufferFromDisk(cx) {
     if (!this.loadedEntry || this.page || this.loading || this.dirty || this.blockEditor !== null || checking()) return;
+    if (binaryKind(this.loadedEntry.path)) return this.refreshBlob(cx, false);
     const entry = this.loadedEntry, seqBefore = this.loadSeq, keyBefore = this.loadedKey;
     // Overlapping clean refreshes must never resolve out of order.
     const myRefresh = ++this.refreshToken, epochBefore = getBus().watchEpoch;
@@ -635,6 +771,22 @@ export default class FileViewer extends View {
       try { fresh = await readTextFile(fullPath, { on: entry.on ?? null }); } catch { return; }
       if (!this.alive || this.dirty || this.blockEditor !== null || this.loadSeq !== seqBefore || this.loadedKey !== keyBefore || this.refreshToken !== myRefresh) return;
       this.applyFreshText(fresh, entry, cx, epochBefore);
+    });
+  }
+
+  // Binary previews have no text to compare: reload when the size and time stamp change.
+  refreshBlob(cx, force) {
+    const entry = this.loadedEntry;
+    if (!entry || entry.on || this.loading || checking()) return;
+    const seq = this.loadSeq, key = this.loadedKey, win = this.isWinEntry(entry);
+    const path = joinPath(entry.root, entry.path, { windows: win });
+    cx.spawn(async (acx) => {
+      let stat;
+      try { stat = await fileStamp(path, win); } catch { return; }
+      if (!this.alive || this.loadSeq !== seq || this.loadedKey !== key || this.loading) return;
+      if (!force && stat && stat.stamp === this.blobStamp && !this.fileError) return;
+      this.loadEntry(entry, acx, { bypassCache: true, keepPage: this.data?.kind === "pdf" ? this.data.page : undefined });
+      acx.notify();
     });
   }
 
@@ -688,7 +840,14 @@ export default class FileViewer extends View {
       for (;;) {
         const cmd = await nextCommand();
         if (!this.alive) break;
-        if (dataKind(this.loadedEntry?.path) && ["toggle-mode", "preview", "edit-source", "edit-visual", "activate-first"].includes(cmd)) {
+        if (cmd === "next-page" || cmd === "prev-page") {
+          const step = cmd === "next-page" ? 1 : -1, data = this.data;
+          if (data?.kind === "pdf") this.showPdfPage(data.page + step, cx);
+          else if (data?.pager && (step > 0 ? data.pager.next : data.pager.prev)) this.turnTable(data, { step }, cx);
+          continue;
+        }
+        if (blobKind(this.loadedEntry?.path) && ["toggle-mode", "preview", "edit-source", "edit-visual", "activate-first"].includes(cmd)) continue;
+        if (textKind(this.loadedEntry?.path) && ["toggle-mode", "preview", "edit-source", "edit-visual", "activate-first"].includes(cmd)) {
           if (cmd === "edit-source" || (cmd === "toggle-mode" && this.viewMode === "preview")) this.showDataSource(cx);
           else if (cmd === "preview" || cmd === "toggle-mode") this.showDataPreview(cx);
           continue;
@@ -899,7 +1058,8 @@ export default class FileViewer extends View {
 
   ensureSourceEditor() {
     if (this.sourceEditor || !this.loadedEntry) return;
-    const ext = this.loadedEntry.path.includes(".") ? this.loadedEntry.path.split(".").pop().toLowerCase() : "txt";
+    const name = textPath(this.loadedEntry.path);
+    const ext = name.includes(".") ? name.split(".").pop().toLowerCase() : "txt";
     const s = settings();
     const fontFamily = s?.font_family || s?.font;
     this.sourceReadonly = !this.canEdit;
@@ -915,8 +1075,7 @@ export default class FileViewer extends View {
       this.sourceEditor.on("change", (_e, cx) => {
         if (!this.sourceEditor) return;
         this.workingText = this.sourceEditor.value();
-        const kind = dataKind(this.loadedEntry?.path);
-        if (kind) {
+        if (isDataPath(this.loadedEntry?.path)) {
           this.parsedDocDirty = false;
         } else if (this.viewMode === "edit" && this.editStyle === "source" && !this.outlineOpen) {
           this.parsedDocDirty = true;
@@ -935,7 +1094,7 @@ export default class FileViewer extends View {
   }
 
   ensureParsedDoc() {
-    if (this.parsedDocDirty && !dataKind(this.loadedEntry?.path)) {
+    if (this.parsedDocDirty && !isDataPath(this.loadedEntry?.path)) {
       this.parsedDoc = parseMarkdownBlocks(this.workingText);
       this.parsedDocDirty = false;
     }
@@ -1174,8 +1333,8 @@ export default class FileViewer extends View {
     const lastUnit = lf.charCodeAt(399999);
     const cut = lastUnit >= 0xd800 && lastUnit <= 0xdbff ? 399999 : 400000;
     this.workingText = truncated ? lf.slice(0, cut) + "\n… (file truncated)" : lf;
-    this.canEdit = !this.page && !this.loadedEntry?.on && !truncated;
-    const kind = dataKind(this.loadedEntry?.path);
+    this.canEdit = !this.page && !this.loadedEntry?.on && !truncated && !binaryKind(this.loadedEntry?.path);
+    const kind = textKind(this.loadedEntry?.path);
     this.parsedDoc = kind ? { leading: "", blocks: [] } : parseMarkdownBlocks(this.workingText);
     this.parsedDocDirty = false;
     this.presentation = null;
@@ -1229,13 +1388,13 @@ export default class FileViewer extends View {
     this.loading = false;
     this.docSeq++;
     const entry = this.loadedEntry;
-    if (entry && !this.fileError && dataKind(entry.path)) {
+    if (entry && !this.fileError && textKind(entry.path)) {
       // Space restoration runs inside render; allocate native state in the next task.
       const seq = this.loadSeq;
       cx.spawn(async (acx) => {
         await acx.sleep(0);
         if (!this.alive || this.loadSeq !== seq) return;
-        this.prepareData(dataKind(entry.path), acx, false);
+        this.prepareData(textKind(entry.path), acx, false);
         if (this.viewMode === "edit") this.ensureSourceEditor();
         acx.notify();
       });
@@ -1251,7 +1410,8 @@ export default class FileViewer extends View {
   // Keep each Space's open file, unsaved edits and mode across Space switches.
   switchSpace(spaceId, requestedKey, cx) {
     this.commitActiveBlock();
-    if (this.activeSpaceId && this.loadedEntry && (this.diskText !== null || this.fileError)) {
+    // Binary previews hold large native state; they reload when the Space comes back.
+    if (this.activeSpaceId && this.loadedEntry && (this.diskText !== null || this.fileError) && !binaryKind(this.loadedEntry.path)) {
       this.spaceBuffers.set(this.activeSpaceId, this.snapshotBuffer());
     }
     this.releaseEditors();
@@ -1288,7 +1448,7 @@ export default class FileViewer extends View {
     this.publishLoaded(cx);
   }
 
-  loadEntry(entry, cx, { bypassCache = false } = {}) {
+  loadEntry(entry, cx, { bypassCache = false, keepPage } = {}) {
     const reqSeq = ++this.loadSeq;
     this.page = null;
     this.pageHistory = [];
@@ -1327,6 +1487,11 @@ export default class FileViewer extends View {
 
     if (!entry?.path || !entry?.root || checking()) {
       this.loading = false;
+      return;
+    }
+
+    if (binaryKind(entry.path)) {
+      this.loadBlob(entry, reqSeq, cx, keepPage);
       return;
     }
 
@@ -1402,6 +1567,203 @@ export default class FileViewer extends View {
           cx.notify();
         }
       }
+    });
+  }
+
+  // Images, PDF, Office files, Parquet, archives and `.gz` text read as bytes, never as text.
+  loadBlob(entry, reqSeq, cx, keepPage) {
+    const kind = binaryKind(entry.path);
+    const win = this.isWinEntry(entry);
+    const path = joinPath(entry.root, entry.path, { windows: win });
+    const live = () => this.alive && this.loadSeq === reqSeq;
+    this.viewMode = "preview";
+    this.loading = true;
+    cx.spawn(async (cx) => {
+      try {
+        if (entry.on) throw viewerFail("This file type previews only on this computer, not on " + entry.on);
+        const stat = await fileStamp(path, win);
+        if (!live()) return;
+        if (!stat) throw viewerFail("This file is no longer available");
+        this.blobStamp = stat.stamp;
+        if (kind === "pdf") return await this.openPdf(path, stat, keepPage ?? 1, reqSeq, cx);
+        const limit = BLOB_LIMIT[kind];
+        if (stat.size > limit) throw viewerFail("File is too large to preview (" + sizeLabel(stat.size) + " · limit " + sizeLabel(limit) + ")");
+        const bytes = await readBytes(path, win);
+        if (!live()) return;
+        if (kind === "gzip") {
+          const text = decodeText(gunzip(bytes, 64 * MB));
+          if (text.includes("\0")) throw viewerFail("Binary file · no text preview");
+          this.applyLoadedText(text, true, cx);
+          if (this.viewMode === "edit") this.ensureSourceEditor();
+          return;
+        }
+        this.docSeq++;
+        const data = this.data = { kind, seq: this.docSeq, size: stat.size };
+        if (kind === "image") await this.buildImage(data, bytes, path, stat);
+        else if (kind === "document" || kind === "slides") {
+          data.kind = "notebook";
+          data.label = (kind === "document" ? "Word document" : "PowerPoint deck") + " · " + sizeLabel(stat.size) + " · text only";
+          data.markdown = kind === "document" ? docxToMarkdown(bytes, inflateRaw) : pptxToMarkdown(bytes, inflateRaw);
+          if (!data.markdown.trim()) data.empty = kind === "document" ? "This document has no text" : "This deck has no text";
+          this.parsedDoc = parseMarkdownBlocks(data.markdown);
+          this.parsedDocDirty = false;
+          this.markdownPresentation();
+        } else if (kind === "sheet") {
+          data.kind = "table";
+          data.book = openWorkbook(bytes, inflateRaw);
+          data.tabs = data.book.sheets.map((sheet) => sheet.name + (sheet.hidden ? " (hidden)" : ""));
+          const first = data.book.sheets.findIndex((sheet) => !sheet.hidden);
+          this.showSheet(data, first < 0 ? 0 : first);
+        } else if (kind === "parquet") {
+          data.kind = "table";
+          data.parquet = openParquet(bytes, {
+            gzip: (u8) => new Uint8Array(zlib.gunzipSync(toAB(u8))),
+            zstd: (u8) => new Uint8Array(zlib.zstdDecompressSync(toAB(u8))),
+          });
+          this.showParquetRows(data, 0);
+        } else if (kind === "archive") {
+          data.kind = "table";
+          const zip = /\.(?:zip|jar|whl)$/i.test(entry.path);
+          const listing = zip ? readZip(bytes) : readTar(/\.(?:tgz|gz)$/i.test(entry.path) ? gunzip(bytes, 256 * MB) : bytes);
+          const table = archiveTable(listing);
+          this.setTable(data, table.header, table.rows, table.summary);
+          if (!table.rows.length) data.empty = "This archive is empty";
+        }
+        this.hasDataPreview = true;
+      } catch (error) {
+        if (live()) {
+          const office = { sheet: "an Excel workbook", document: "a Word document", slides: "a PowerPoint deck" }[kind];
+          this.data = null;
+          this.hasDataPreview = false;
+          this.fileError = office && /^Not a zip file/.test(error?.viewerMessage ?? "")
+            ? "Not " + office + ", or the file is damaged"
+            : error?.viewerMessage || "Cannot preview this file";
+        }
+      } finally {
+        if (live()) {
+          this.loading = false;
+          cx.notify();
+        }
+      }
+    });
+  }
+
+  async buildImage(data, bytes, path, stat) {
+    const info = imageInfo(bytes, path);
+    if (!info) throw viewerFail("Not an image, or the file is damaged");
+    data.label = info.format + (info.width ? " · " + numberLabel(info.width) + " × " + numberLabel(info.height) : "") + " · " + sizeLabel(stat.size);
+    let content = bytes, ext = IMAGE_EXT[info.format];
+    if (info.format === "ICO") {
+      const icon = icoToPng(bytes, deflate);
+      if (!icon) throw viewerFail("Cannot read this icon file");
+      content = icon.bytes;
+      ext = "png";
+      Object.assign(info, { width: icon.width, height: icon.height });
+    }
+    if (!ext) {
+      data.message = info.format + " images cannot be drawn here";
+      return;
+    }
+    data.width = info.width;
+    data.height = info.height;
+    data.image = await writePreview(sha1(path + "|" + stat.stamp) + "." + ext, content);
+  }
+
+  setTable(data, header, rows, label) {
+    data.table = { header, rows, truncated: false };
+    data.columns = tableColumns(header, rows);
+    data.label = label;
+    data.rowOffset ??= 0;
+  }
+
+  showSheet(data, index) {
+    const table = sheetTable(data.book, index);
+    data.tab = index;
+    data.empty = !table.header.length && !table.rows.length ? "This sheet is empty" : null;
+    data.rowOffset = 0;
+    this.setTable(data, table.header, table.rows, numberLabel(table.rows.length) + " rows · " + table.header.length + " columns"
+      + (table.truncated ? " · first 5,000 shown" : "") + (table.wide ? " · first 200 columns" : ""));
+  }
+
+  showParquetRows(data, start) {
+    const pq = data.parquet;
+    const rows = pq.numRows ? pq.readRows(start, Math.min(PARQUET_PAGE, pq.numRows - start)).map((row) => row.map(formatCell)) : [];
+    data.rowOffset = start;
+    data.empty = pq.numRows ? null : "This file has no rows";
+    data.pager = { prev: start > 0, next: start + rows.length < pq.numRows, start };
+    this.setTable(data, pq.columns.map((col) => col.name), rows, (pq.numRows
+      ? "Rows " + numberLabel(start + 1) + "–" + numberLabel(start + rows.length) + " of " + numberLabel(pq.numRows)
+      : "0 rows") + " · " + pq.columns.length + " columns");
+  }
+
+  // `step` pages Parquet rows (-1 or 1); `sheet` picks a workbook sheet.
+  turnTable(data, { step = 0, sheet = null }, cx) {
+    if (this.data !== data) return;
+    try {
+      if (sheet !== null) this.showSheet(data, sheet);
+      else if (data.parquet) this.showParquetRows(data, Math.max(0, data.pager.start + step * PARQUET_PAGE));
+    } catch (error) {
+      this.data = null;
+      this.hasDataPreview = false;
+      this.fileError = error?.viewerMessage || "Cannot read this part of the file";
+    }
+    cx.notify();
+  }
+
+  async openPdf(path, stat, page, reqSeq, cx) {
+    let r;
+    try {
+      r = await exec("pdfinfo", [path]);
+    } catch (error) {
+      if (/program not found|cannot run/i.test(String(error?.message))) throw viewerFail("PDF preview needs Poppler: install it and put pdfinfo and pdftoppm on PATH");
+      throw error;
+    }
+    if (!this.alive || this.loadSeq !== reqSeq) return;
+    if (r.code !== 0) {
+      if (/password/i.test(r.stderr)) throw viewerFail("This PDF is password-protected");
+      if (/Couldn't open/i.test(r.stderr)) throw viewerFail("This file is no longer available");
+      throw viewerFail("Not a PDF file, or the file is damaged");
+    }
+    const info = parsePdfInfo(r.stdout);
+    if (!info.pages) throw viewerFail("This PDF has no pages");
+    this.docSeq++;
+    this.data = { kind: "pdf", seq: this.docSeq, path, key: sha1(path + "|" + stat.stamp), info, size: stat.size,
+      page: Math.max(1, Math.min(info.pages, page)), win: window()?.platform === "windows" };
+    this.hasDataPreview = true;
+    this.showPdfPage(this.data.page, cx);
+  }
+
+  showPdfPage(page, cx) {
+    const data = this.data;
+    if (data?.kind !== "pdf" || page < 1 || page > data.info.pages) return;
+    data.page = page;
+    data.image = null;
+    data.error = null;
+    cx.notify();
+    cx.spawn(async (acx) => {
+      try {
+        const name = data.key + "-p" + page + ".png", dir = previewDir();
+        await fs.mkdir(dir, { recursive: true });
+        if (!(await fs.exists(dir + "/" + name))) {
+          const r = await exec("pdftoppm", ["-png", "-r", "144", "-f", String(page), "-l", String(page), "-singlefile",
+            data.path, nativePath(dir + "/" + name.slice(0, -4), data.win)]);
+          if (r.code !== 0) throw viewerFail(/password/i.test(r.stderr) ? "This PDF is password-protected" : "Cannot draw this page");
+        }
+        await touchPreview(name);
+        // The page's pixel size gives its shape; pages of one PDF can differ.
+        const head = await fs.readFile(dir + "/" + name);
+        if (this.data !== data || data.page !== page) return;
+        const size = imageInfo(head, name);
+        data.image = "data/file-viewer/preview/" + name;
+        data.width = size?.width ?? data.info.width * 2;
+        data.height = size?.height ?? data.info.height * 2;
+      } catch (error) {
+        if (this.data !== data || data.page !== page) return;
+        data.error = /program not found|cannot run/i.test(String(error?.message))
+          ? "PDF preview needs Poppler: install it and put pdfinfo and pdftoppm on PATH"
+          : error?.viewerMessage || "Cannot draw this page";
+      }
+      if (this.alive && this.data === data) acx.notify();
     });
   }
 
@@ -1655,7 +2017,7 @@ export default class FileViewer extends View {
 
   // `#heading-slug` links: jump to the heading block (activating it in Visual mode).
   openAnchor(rawSlug, cx) {
-    if (dataKind(this.loadedEntry?.path)) return;
+    if (isDataPath(this.loadedEntry?.path)) return;
     this.ensureParsedDoc();
     let slug = String(rawSlug ?? "");
     try { slug = decodeURIComponent(slug); } catch {}
@@ -2532,7 +2894,7 @@ export default class FileViewer extends View {
   }
 
   showDataPreview(cx) {
-    const kind = dataKind(this.loadedEntry?.path);
+    const kind = textKind(this.loadedEntry?.path);
     if (!kind || this.loading || this.fileError) return;
     if (this.data?.seq !== this.docSeq) this.prepareData(kind, cx, false, this.hasDataPreview);
     if (!this.hasDataPreview) return;
@@ -2563,8 +2925,17 @@ export default class FileViewer extends View {
         this.parsedDocDirty = false;
         this.markdownPresentation();
       }
+    } else if (kind === "svg") {
+      // Drawn from a copy in app data, written per display size (see `svgAsset`).
+      this.hasDataPreview = /<svg\b/i.test(text);
+      if (this.hasDataPreview) {
+        const size = svgSize(text);
+        Object.assign(data, { svgText: text, svgKey: sha1(text), assets: new Map(), pending: new Set(), natural: size });
+        data.label = "SVG" + (size.width ? " · " + numberLabel(size.width) + " × " + numberLabel(size.height) : "") + " · " + sizeLabel(text.length);
+      }
     } else if (kind === "table") {
-      const delimiter = /\.tsv$/i.test(this.loadedEntry.path) ? "\t" : null;
+      const name = textPath(this.loadedEntry.path);
+      const delimiter = /\.(?:tsv|tab)$/i.test(name) ? "\t" : /\.psv$/i.test(name) ? "|" : null;
       // Later pages of a large file reuse the first page's header and delimiter.
       const page = this.page;
       const first = page?.first ?? 1;
@@ -2577,15 +2948,7 @@ export default class FileViewer extends View {
       data.table = { header: part.header, rows: part.rows, delimiter: part.delimiter, truncated: part.truncated };
       data.rowOffset = part.before;
       if (first === 1 || !this.tableHead?.header) this.tableHead = part.head;
-      const { header, rows } = data.table;
-      const sample = rows.slice(0, 200);
-      const columns = rows.reduce((n, row) => Math.max(n, row.length), header.length);
-      data.columns = Array.from({ length: columns }, (_, i) => {
-        const values = sample.map(row => row[i] ?? "");
-        const filled = values.filter(v => v.trim());
-        const width = Math.max(6, Math.min(40, Math.max((header[i] ?? "").length, ...values.map(v => v.length))));
-        return { width: width * 8 + 16, numeric: filled.length > 0 && filled.every(v => /^[+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?$/i.test(v.trim())) };
-      });
+      data.columns = tableColumns(data.table.header, data.table.rows);
     } else {
       data.lines = splitJsonlLines(text, this.page?.first ?? 1);
       data.memo = new Map();
@@ -2705,11 +3068,15 @@ export default class FileViewer extends View {
     const { t } = state, data = this.data;
     if (data.kind === "json") return Editor.new(this.detailEditor).flex_1().min_h(0);
     if (data.kind === "table") return this.renderTable(data, t);
+    if (data.kind === "image" || data.kind === "pdf" || data.kind === "svg") return this.renderImage(data, t, state.cx);
     if (data.kind === "notebook") {
       if (data.markdown === null) return div().p(12).text_color(t.dim)
         .child(this.page ? "Notebook preview needs the complete file. Open Source to read this page." : "Invalid notebook · open Source to inspect the JSON");
-      return v_flex().id("viewer-notebook").flex_1().min_h(0).overflow_y_scrollbar().px(20).py(16).gap(10)
-        .children(this.renderMarkdownRows(state));
+      return v_flex().flex_1().min_h(0)
+        .when(Boolean(data.label), (el) => el.child(this.infoStrip("doc-info", data.label, t)))
+        .when(Boolean(data.empty), (el) => el.child(div().px(20).py(16).text_size(12.5).text_color(t.dim).child(data.empty)))
+        .when(!data.empty, (el) => el.child(v_flex().id("viewer-notebook").flex_1().min_h(0).overflow_y_scrollbar().px(20).py(16).gap(10)
+          .children(this.renderMarkdownRows(state))));
     }
     const total = numberLabel(data.lines.length);
     const count = data.query ? numberLabel(data.indices.length) + " of " + total : total + " records";
@@ -2778,6 +3145,67 @@ export default class FileViewer extends View {
         .child(Editor.new(this.detailEditor).flex_1().min_h(0))));
   }
 
+  // One 28px line of file facts, with optional buttons on the right.
+  infoStrip(id, label, t, buttons = []) {
+    return h_flex().id(id).h(28).flex_none().px(12).gap(4).items_center().border_b_1().border_color(t.border)
+      .child(div().flex_1().min_w(0).truncate().font_family("monospace").text_size(11.5).text_color(t.dim).child(label))
+      .children(buttons);
+  }
+
+  // The host draws an SVG at the size its own width and height give, so each display size gets its own file.
+  svgAsset(data, box, cx) {
+    const key = box.width + "x" + box.height;
+    const ready = data.assets.get(key);
+    if (ready) return (data.shown = ready);
+    if (!data.pending.has(key) && !checking()) {
+      data.pending.add(key);
+      cx.spawn(async (acx) => {
+        try {
+          const rel = await writePreview(data.svgKey + "-" + key + ".svg", scaleSvgForDisplay(data.svgText, box.width, box.height));
+          data.assets.set(key, rel);
+        } catch {
+          data.error = "Cannot draw this SVG";
+        }
+        if (this.alive && this.data === data) acx.notify();
+      });
+    }
+    return data.shown ?? null;
+  }
+
+  renderImage(data, t, cx) {
+    const pdf = data.kind === "pdf";
+    // Whole multiples of 8 so a small resize does not write a new SVG file.
+    const availW = Math.max(120, Math.floor(((this.viewerWidth ?? 520) - 34) / 8) * 8);
+    const availH = Math.max(120, Math.floor(((this.viewerHeight ?? 480) - 112) / 8) * 8);
+    if (data.kind === "svg" && !data.error) {
+      const box = fitBox(data.natural.width ?? 300, data.natural.height ?? 150, availW, availH);
+      Object.assign(data, { width: box.width, height: box.height, image: this.svgAsset(data, box, cx) });
+    }
+    let body;
+    const note = (text, color = t.dim) => div().px(8).py(16).text_size(12.5).text_color(color).child(text);
+    if (data.message) body = note(data.message);
+    else if (data.error) body = note(data.error, t.ansi1);
+    else if (!data.image) body = note(pdf ? "Drawing page " + numberLabel(data.page) + "…" : "Loading image…");
+    else {
+      // PDF pages are drawn at 144 dpi: two thirds of the pixel width is the page's size at 96 dpi.
+      const box = pdf ? fitBox(data.width * 2 / 3, data.height * 2 / 3, availW, Infinity)
+        : fitBox(data.width, data.height, availW, availH);
+      body = image(data.image).w(box.width).h(box.height).flex_none();
+    }
+    const label = pdf
+      ? "Page " + numberLabel(data.page) + " of " + numberLabel(data.info.pages) + (data.info.title ? " · " + data.info.title : "") + " · " + sizeLabel(data.size)
+      : data.label ?? "";
+    const buttons = pdf ? [
+      this.dataButton("pdf-prev", "chevron-left", "Previous page (Left)", t, data.page > 1, (cx) => this.showPdfPage(data.page - 1, cx)),
+      this.dataButton("pdf-next", "chevron-right", "Next page (Right)", t, data.page < data.info.pages, (cx) => this.showPdfPage(data.page + 1, cx)),
+    ] : [];
+    return v_flex().flex_1().min_h(0)
+      .child(this.infoStrip("image-info", label, t, buttons))
+      .child(v_flex().id(pdf ? "viewer-pdf-" + data.page : "viewer-image").flex_1().min_h(0).overflow_y_scrollbar().p(16).items_center()
+        .when(!pdf, (el) => el.justify_center())
+        .child(body));
+  }
+
   renderTable(data, t) {
     const { header, rows, truncated } = data.table;
     const offset = data.rowOffset ?? 0;
@@ -2790,16 +3218,32 @@ export default class FileViewer extends View {
       .child(div().w(gutter).pr(8).flex_none().border_r_1().border_color(t.border).text_right().text_color(t.dim).child(index < 0 ? "" : String(offset + index + 1)))
       .children(data.columns.map((col, i) => div().w(col.width).px(8).flex_none().border_r_1().border_color(t.border).truncate()
         .when(col.numeric, cell => cell.text_right()).tooltip(fields[i] ?? "").child((fields[i] ?? "").replace(/\r?\n/g, " "))));
+    const pager = data.pager ? [
+      this.dataButton("rows-prev", "chevron-left", "Previous rows", t, data.pager.prev, (cx) => this.turnTable(data, { step: -1 }, cx)),
+      this.dataButton("rows-next", "chevron-right", "Next rows", t, data.pager.next, (cx) => this.turnTable(data, { step: 1 }, cx)),
+    ] : [];
+    const tabs = data.tabs?.length > 1 ? h_flex().id("sheet-tabs").h(32).flex_none().px(8).gap(2).items_center()
+      .overflow_x_scroll().border_b_1().border_color(t.border)
+      .children(data.tabs.map((name, i) => div().id("sheet-tab-" + i).h(24).px(10).flex_none().flex().items_center().rounded(5)
+        .text_size(12).whitespace_nowrap().cursor_pointer().accessibility_label("Sheet " + name)
+        .when(i === data.tab, (el) => el.bg(t.selected).text_color(t.foreground))
+        .when(i !== data.tab, (el) => el.text_color(t.muted).hover((st) => st.bg(t.hover).text_color(t.foreground)))
+        .on_click((_e, cx) => this.turnTable(data, { sheet: i }, cx))
+        .child(name))) : null;
+    const label = data.label ?? numberLabel(rows.length) + " rows · " + data.columns.length + " columns" + (truncated ? " · first 5,000 shown" : "");
+    // A new Parquet page or sheet gets a new list, so it opens at its first row.
+    const listId = "table-rows" + (data.pager ? "-" + data.pager.start : "") + (data.tabs ? "-s" + data.tab : "");
     return v_flex().flex_1().min_h(0)
-      .child(div().h(28).px(12).flex_none().flex().items_center().font_family("monospace").text_size(11.5).text_color(t.dim)
-        .child(numberLabel(rows.length) + " rows · " + data.columns.length + " columns" + (truncated ? " · first 5,000 shown" : "")))
-      .child(v_flex().id("table-horizontal").flex_1().min_h(0).min_w(0).overflow_x_scrollbar()
+      .when(Boolean(tabs), (el) => el.child(tabs))
+      .child(this.infoStrip("table-info", label, t, pager))
+      .when(Boolean(data.empty), (el) => el.child(div().px(20).py(16).text_size(12.5).text_color(t.dim).child(data.empty)))
+      .when(!data.empty, (el) => el.child(v_flex().id("table-horizontal").flex_1().min_h(0).min_w(0).overflow_x_scrollbar()
         .child(v_flex().w(width).h_full().min_h(0).flex_none()
           .child(row(header, -1))
           .child(v_flex().relative().flex_1().min_h(0)
-            .child(v_virtual_list("table-rows", rows.length, 28, i => String(i),
+            .child(v_virtual_list(listId, rows.length, 28, i => String(i),
               range => rows.slice(range.start, range.end).map((fields, i) => row(fields, range.start + i))).size_full())
-            .child(Scrollbar.vertical("table-rows").absolute().inset_0()))));
+            .child(Scrollbar.vertical(listId).absolute().inset_0())))));
   }
 
   render(cx) {
@@ -2847,6 +3291,7 @@ export default class FileViewer extends View {
     const fileName = parts.length ? parts[parts.length - 1] : "Viewer";
     const dirHint = parts.length > 1 ? parts.slice(0, -1).join("/") : "";
     const isMarkdown = MD_RE.test(filePath);
+    const blob = Boolean(blobKind(filePath));
     const dataPreview = this.hasDataPreview && this.viewMode === "preview";
     const s = settings();
     const fontFamily = s?.font_family || s?.font;
@@ -2884,12 +3329,20 @@ export default class FileViewer extends View {
 
     return v_flex().id("file-viewer").size_full().min_h(0).overflow_hidden().text_color(t.foreground).text_size(13)
       .when(Boolean(this.focusHandle), (el) => el.track_focus(this.focusHandle))
-      .on_size_change(({ width }, cx) => { if (width !== this.viewerWidth) { this.viewerWidth = width; cx.notify(); } })
+      .on_size_change(({ width, height }, cx) => {
+        if (width === this.viewerWidth && height === this.viewerHeight) return;
+        this.viewerWidth = width;
+        this.viewerHeight = height;
+        cx.notify();
+      })
       .when(!bare, (el) => el.rounded(10).bg(t.background).border_1().border_color(t.border))
       .on_key_down((e, cx) => {
         if (e.keystroke === "ctrl-s" || e.keystroke === "cmd-s") {
           cx.stop_propagation();
           this.save(cx);
+        } else if (this.data?.kind === "pdf" && dataPreview && (e.keystroke === "left" || e.keystroke === "right")) {
+          cx.stop_propagation();
+          this.showPdfPage(this.data.page + (e.keystroke === "left" ? -1 : 1), cx);
         }
       })
       .child(
@@ -2910,7 +3363,7 @@ export default class FileViewer extends View {
               )
           ))
           .when(!dirHint, (el) => el.child(div().flex_1()))
-          .when(Boolean(filePath) && (isMarkdown || this.hasDataPreview), (el) =>
+          .when(Boolean(filePath) && !blob && (isMarkdown || this.hasDataPreview), (el) =>
             el.child(
               h_flex().gap(2).p(2).rounded(7).bg(t.raised).flex_none()
                 .child(modeIcon("viewer-mode-preview", "mode-preview", this.viewMode === "preview", "Preview (Read)", (_e, cx) => {
@@ -2944,7 +3397,7 @@ export default class FileViewer extends View {
                 .child(svg("mods/file-viewer/outline.svg").size(14).flex_none())
             )
           )
-          .when(Boolean(filePath) && !isMarkdown && (this.hasDataPreview || Boolean(this.sourceEditor)), (el) =>
+          .when(Boolean(filePath) && !isMarkdown && !blob && (this.hasDataPreview || Boolean(this.sourceEditor)), (el) =>
             el.child(
               div().id("viewer-wrap").size(24).flex_none().rounded(5).flex().items_center().justify_center().cursor_pointer()
                 .accessibility_label("Toggle word wrap")

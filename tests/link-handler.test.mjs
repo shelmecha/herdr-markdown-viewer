@@ -1,4 +1,6 @@
 import * as data from "../mods/file-viewer/data.js";
+import * as formats from "../mods/file-viewer/formats.js";
+import * as parquet from "../mods/file-viewer/parquet.js";
 import test from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
@@ -119,6 +121,10 @@ function makeIsolatedModHarness({ api, storageMap, failBySpaceSet = () => false,
           "fs/promises": {},
           "./markdown.js": md,
           "./data.js": data,
+          "./formats.js": formats,
+          "./parquet.js": parquet,
+          zlib: {},
+          crypto: {},
           "./mermaid.js": mermaidStub,
         },
         sharedGlobal,

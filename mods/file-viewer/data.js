@@ -1,6 +1,7 @@
 const extensions = new Map([
-  ["jsonl", "jsonl"], ["ndjson", "jsonl"], ["json", "json"], ["geojson", "json"],
-  ["csv", "table"], ["tsv", "table"], ["ipynb", "notebook"],
+  ["jsonl", "jsonl"], ["ndjson", "jsonl"], ["json", "json"], ["geojson", "json"], ["topojson", "json"],
+  ["jsonld", "json"], ["har", "json"], ["webmanifest", "json"], ["map", "json"],
+  ["csv", "table"], ["tsv", "table"], ["tab", "table"], ["psv", "table"], ["ipynb", "notebook"], ["svg", "svg"],
 ]);
 
 export function dataKind(path) {

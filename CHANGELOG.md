@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.5.0 — 2026-12-11
+
+### Added
+- **Images (`mods/file-viewer`, `formats.js`):** `.png`, `.jpg`, `.jpeg`, `.gif`, `.webp`, `.bmp`, `.tif`, `.tiff`, and `.ico` open as a picture that fits the viewer, under a `PNG · 1,920 × 1,080 · 2.3 MB` line. `.ico` files show their largest icon (converted to PNG). `.avif` files show their format and size only, because Herdr cannot draw them. `.svg` files open as a picture with an editable Source mode.
+- **PDF:** Pages are drawn by Poppler (`pdfinfo` and `pdftoppm` on `PATH`) with a `Page 3 of 12` line, previous / next buttons, and `←` / `→`. Without Poppler, the viewer says what to install. Password-protected PDFs show a message.
+- **Excel, Word, PowerPoint:** `.xlsx` and `.xlsm` open as a table per sheet with sheet tabs (first 5,000 rows and 200 columns). Dates show as dates, and a formula without a saved result shows as its formula. `.docx` opens as formatted text with headings, lists, and tables. `.pptx` opens as the text of each slide with its speaker notes. All three are read-only previews.
+- **Parquet (`parquet.js`):** `.parquet` files open as a table of 500 rows per page with previous / next buttons. A built-in reader handles plain, Snappy, gzip, and Zstandard data, dictionary and delta encodings, nested lists and structs (shown as JSON), and dates and timestamps.
+- **Archives and gzip:** `.zip`, `.jar`, `.whl`, `.tar`, `.tgz`, and `.tar.gz` open as a list of entries with sizes and dates. A gzip text file (`.jsonl.gz`, `.csv.gz`, `.log.gz`, and similar) opens as the file inside it, read-only, with the record list or table when the inner type has one.
+- **More text types:** `.tab` and `.psv` open as tables; `.har`, `.jsonld`, `.topojson`, `.webmanifest`, and `.map` as JSON; `.qmd` and `.rmd` as Markdown.
+- **`file-viewer.next-page` / `file-viewer.prev-page` commands:** Turn a PDF page or a Parquet page from a key binding.
+- **Terminal `Ctrl+Click`:** The new file types open in the viewer from terminal paths and OSC 8 links.
+
+### Notes
+- Binary previews work for files on this computer only; a file in a remote SSH Space shows a message. Size limits: 64 MB for images, Office files, and gzip text; 256 MB for Parquet and archives. Drawn pictures and PDF pages are kept under `data/file-viewer/preview` (the newest 48).
+
 ## 0.4.0 — 2026-12-11
 
 ### Added
