@@ -1,0 +1,103 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import {
+  dataKind, splitJsonlLines, parseRecord, summarizeRecord, prettyJson,
+  parseDelimited, notebookToMarkdown, filterRecords,
+} from "../mods/file-viewer/data.js";
+
+test("data kinds follow the final extension, case independently", () => {
+  for (const [kind, extensions] of Object.entries({
+    jsonl: ["jsonl", "ndjson"], json: ["json", "geojson"], table: ["csv", "tsv"], notebook: ["ipynb"],
+  })) {
+    for (const ext of extensions) assert.equal(dataKind("fixtures/file." + ext.toUpperCase()), kind);
+  }
+  for (const path of [null, "json", "table.csv.js", "data.json/f", ".mdc"]) assert.equal(dataKind(path), null);
+});
+
+test("JSONL preserves physical lines and raw content through blank lines, filtering and parse failures", () => {
+  const lines = splitJsonlLines('  {"msg":"Alpha"}\r\n \r\n broken alpha \r\nnull\r\n', 1001);
+  assert.deepEqual(lines.map(x => x.line), [1001, 1003, 1004]);
+  assert.equal(lines[1].raw, " broken alpha ");
+  assert.deepEqual(filterRecords(lines, "ALPHA"), [0, 1]);
+  assert.deepEqual(filterRecords(lines, ""), [0, 1, 2]);
+  assert.deepEqual(filterRecords(lines, "missing"), []);
+  assert.deepEqual(splitJsonlLines("\r\n \t"), []);
+  assert.equal(splitJsonlLines("42")[0].line, 1);
+  assert.deepEqual(parseRecord("null"), { ok: true, value: null });
+  assert.equal(parseRecord(lines[1].raw).ok, false);
+  assert.ok(parseRecord(lines[1].raw).error);
+});
+
+test("record summaries prefer transcript text, distinct roles and meaningful tool labels", () => {
+  const parts = [{ type: "tool_use", name: "Bash" }, { type: "text", text: "  sample\n text " }];
+  assert.deepEqual(summarizeRecord({ type: "message", message: { role: "assistant", content: parts }, input: "later" }),
+    { label: "message · assistant", time: "", preview: "sample text" });
+  assert.equal(summarizeRecord({ type: "user", message: { role: "user", content: parts.slice(0, 1) } }).preview, "tool_use: Bash");
+  assert.equal(summarizeRecord({ type: "user", message: { role: "user" } }).label, "user");
+  assert.equal(summarizeRecord({ content: "", prompt: "test", completion: "later" }).preview, "test");
+  for (const key of ["type", "role", "event", "level", "kind", "name", "op"]) assert.equal(summarizeRecord({ [key]: key }).label, key);
+  for (const [v, type] of [[null, "null"], [[], "array"], [12, "number"], ["s", "string"], [true, "boolean"]])
+    assert.equal(summarizeRecord(v).label, type);
+  assert.equal(summarizeRecord({ k: 4 }).preview, '{"k":4}');
+  assert.equal(summarizeRecord({ message: "x".repeat(250) }).preview, "x".repeat(200));
+});
+
+test("local times agree across epoch seconds, milliseconds and ISO input", () => {
+  const date = new Date(1700000000000);
+  const expected = [date.getHours(), date.getMinutes(), date.getSeconds()].map(n => String(n).padStart(2, "0")).join(":");
+  for (const [key, value] of Object.entries({ timestamp: date.toISOString(), ts: +date / 1000, time: +date,
+    created_at: date.toISOString(), createdAt: +date, date: +date / 1000 })) {
+    assert.equal(summarizeRecord({ [key]: value }).time, expected);
+  }
+  assert.equal(summarizeRecord({ time: "unknown" }).time, "");
+});
+
+test("pretty JSON indents valid input and returns null for malformed documents", () => {
+  assert.equal(prettyJson('{"a":[1]}'), '{\n  "a": [\n    1\n  ]\n}');
+  assert.equal(prettyJson("{"), null);
+  assert.equal(prettyJson("null"), "null");
+});
+
+test("delimiter detection ignores quoted separators, doubled quotes and quoted physical newlines", () => {
+  for (const separator of [",", ";", "|", "\t"]) {
+    const result = parseDelimited(['"a,;|"', "items"].join(separator) + "\r\n"
+      + ['"multi\r\nline ""one"""', ""].join(separator) + "\r\n");
+    assert.deepEqual(result, { header: ["a,;|", "items"], rows: [['multi\r\nline "one"', ""]], delimiter: separator, truncated: false });
+  }
+  assert.deepEqual(parseDelimited("a,b\tc\nx,y\tz", { delimiter: "\t" }).header, ["a,b", "c"]);
+  assert.deepEqual(parseDelimited("").header, []);
+  assert.deepEqual(parseDelimited("x,y\n1,2\n").rows, [["1", "2"]]);
+});
+
+test("CSV row cap counts data rows only and ignores a terminal line break", () => {
+  const exact = "field\n" + "value\n".repeat(5000);
+  assert.equal(parseDelimited(exact).truncated, false);
+  const overflow = parseDelimited(exact + "last");
+  assert.equal(overflow.rows.length, 5000);
+  assert.equal(overflow.truncated, true);
+});
+
+test("notebooks preserve markdown, fence embedded backticks and bound rich outputs", () => {
+  const tick = String.fromCharCode(96);
+  const result = notebookToMarkdown(JSON.stringify({
+    metadata: { kernelspec: { language: "r" } },
+    cells: [{ cell_type: "markdown", source: ["## Sample"] }, { cell_type: "code", source: [tick.repeat(4), "\n"], outputs: [
+      { output_type: "stream", text: ["line\n".repeat(43)] },
+      { data: { "text/plain": ["42"], "text/html": "<script>never</script>", "image/png": "unused" } },
+      { output_type: "error", ename: "SampleError", evalue: "message" },
+    ] }],
+  }));
+  assert.ok(result.startsWith("## Sample\n\n" + tick.repeat(5) + "r\n" + tick.repeat(4) + "\n" + tick.repeat(5)));
+  assert.ok(result.includes("line\n".repeat(40) + "… (3 more lines)"));
+  assert.ok(result.includes(tick.repeat(3) + "text\n42\n" + tick.repeat(3)));
+  assert.match(result, /SampleError: message/);
+  assert.match(result, /\*Image output omitted\.\*/);
+  assert.match(result, /\*HTML output omitted\.\*/);
+  assert.ok(!result.includes("<script>"));
+  const code = { cells: [{ cell_type: "code", source: "sample" }] };
+  assert.ok(notebookToMarkdown(JSON.stringify(code)).includes("python\nsample"));
+  code.metadata = { language_info: { name: "julia" }, kernelspec: { language: "r" } };
+  assert.ok(notebookToMarkdown(JSON.stringify(code)).includes("julia\nsample"));
+  assert.equal(notebookToMarkdown('{"cells":[]}'), "");
+  for (const bad of ["false", "{}", "bad"]) assert.equal(notebookToMarkdown(bad), null);
+});

@@ -1,7 +1,8 @@
 // Pure lossless Markdown block parser, formatter, task toggler, and path helpers.
 // Zero Herdr host imports so `node --test` runs directly against this module.
 
-export const MD_RE = /\.(md|markdown|mdx)$/i;
+export const MD_RE = /\.(md|markdown|mdx|mdc)$/i;
+export const VIEWER_LINK_RE = /\.(?:md|markdown|mdx|mdc|jsonl|ndjson|ipynb|csv|tsv)$/i;
 export const TASK_LINE_RE = /^([ \t]*(?:[-*+]|\d+[.)])[ \t]+\[)([ xX/!?>-])(\][ \t]+|\]$)(.*)$/;
 
 export const INLINE = {
@@ -122,7 +123,7 @@ export function editorUrlToPath(url, { windows = null } = {}) {
   if (!m) return null;
   let path = m[1];
   try { path = decodeURIComponent(path); } catch { return null; }
-  path = path.replace(/(\.(?:md|markdown|mdx))(?::\d+(?::\d+|-\d+)?|\(\d+(?:,\d+)?\))$/i, "$1");
+  path = path.replace(/(\.(?:md|markdown|mdx|mdc|jsonl|ndjson|ipynb|csv|tsv))(?::\d+(?::\d+|-\d+)?|\(\d+(?:,\d+)?\))$/i, "$1");
   if (windows === true) path = path.replace(/\\/g, "/");
   if (windows !== false && /^\/[a-zA-Z]:(?:\/|$)/.test(path)) path = path.slice(1);
   return path || null;
@@ -130,7 +131,7 @@ export function editorUrlToPath(url, { windows = null } = {}) {
 
 // Extract `#heading-slug` appearing after `.md/.markdown/.mdx`, ignoring `#L10-L20` line fragments.
 export function extractMarkdownHeadingAnchor(raw) {
-  const m = /\.(?:md|markdown|mdx)(?::\d+(?::\d+|-\d+)?|\(\d+(?:,\d+)?\))?(?:\?[^#\s]*)?#([^\s]+)$/i.exec(String(raw ?? "").trim());
+  const m = /\.(?:md|markdown|mdx|mdc)(?::\d+(?::\d+|-\d+)?|\(\d+(?:,\d+)?\))?(?:\?[^#\s]*)?#([^\s]+)$/i.exec(String(raw ?? "").trim());
   if (!m) return null;
   const frag = m[1];
   if (/^L?\d+(?:-L?\d+)?$/i.test(frag)) return null;
@@ -375,10 +376,10 @@ export function cleanRawLinkPath(raw, { cwd = "", homeDir = "", on = null, windo
     }
     s = fileUrlToPath(s, { windows });
     if (!s) return null;
-    s = s.replace(/(\.(?:md|markdown|mdx))(?::\d+(?::\d+|-\d+)?|\(\d+(?:,\d+)?\))$/i, "$1");
+    s = s.replace(/(\.(?:md|markdown|mdx|mdc|jsonl|ndjson|ipynb|csv|tsv))(?::\d+(?::\d+|-\d+)?|\(\d+(?:,\d+)?\))$/i, "$1");
   } else {
     if (on && windows === false && (/^[a-zA-Z]:[\\/]/.test(s) || /^\\\\/.test(s))) return null;
-    s = s.replace(/(\.(?:md|markdown|mdx))(?::\d+(?::\d+|-\d+)?|\(\d+(?:,\d+)?\))?(?:\?[^#\s]*)?(?:#[^\s]*)?$/i, "$1");
+    s = s.replace(/(\.(?:md|markdown|mdx|mdc|jsonl|ndjson|ipynb|csv|tsv))(?::\d+(?::\d+|-\d+)?|\(\d+(?:,\d+)?\))?(?:\?[^#\s]*)?(?:#[^\s]*)?$/i, "$1");
   }
 
   s = trimPathSlash(s, { windows });
@@ -425,7 +426,7 @@ export function parseOpenCommandArg(rawArg, { fallbackRoot = "", homeDir = "", o
     anchor = extractMarkdownHeadingAnchor(raw);
     const decoded = fileUrlToPath(raw, { windows: on ? Boolean(windows) : (winHint || null) });
     if (!decoded) return null;
-    s = decoded.replace(/(\.(?:md|markdown|mdx))(?::\d+(?::\d+|-\d+)?|\(\d+(?:,\d+)?\))$/i, "$1");
+    s = decoded.replace(/(\.(?:md|markdown|mdx|mdc|jsonl|ndjson|ipynb|csv|tsv))(?::\d+(?::\d+|-\d+)?|\(\d+(?:,\d+)?\))$/i, "$1");
   } else if (literal) {
     const lastSep = Math.max(raw.lastIndexOf("/"), winHint ? raw.lastIndexOf("\\") : -1);
     const basePart = lastSep >= 0 ? raw.slice(lastSep + 1) : raw;
@@ -434,8 +435,8 @@ export function parseOpenCommandArg(rawArg, { fallbackRoot = "", homeDir = "", o
     if (winHint && /[?:]/.test(checkBase)) return null;
   } else {
     const mdRe = winHint
-      ? /^((?:.*[\\/])?[^\\/]*?\.(?:md|markdown|mdx))((?::\d+(?::\d+|-\d+)?|\(\d+(?:,\d+)?\))?(?:\?[^#]*)?(?:#.*)?)$/i
-      : /^((?:.*\/)?[^/]*?\.(?:md|markdown|mdx))((?::\d+(?::\d+|-\d+)?|\(\d+(?:,\d+)?\))?(?:\?[^#]*)?(?:#.*)?)$/i;
+      ? /^((?:.*[\\/])?[^\\/]*?\.(?:md|markdown|mdx|mdc))((?::\d+(?::\d+|-\d+)?|\(\d+(?:,\d+)?\))?(?:\?[^#]*)?(?:#.*)?)$/i
+      : /^((?:.*\/)?[^/]*?\.(?:md|markdown|mdx|mdc))((?::\d+(?::\d+|-\d+)?|\(\d+(?:,\d+)?\))?(?:\?[^#]*)?(?:#.*)?)$/i;
     const mdMatch = mdRe.exec(raw);
     if (mdMatch) {
       s = mdMatch[1];
@@ -567,8 +568,8 @@ export function resolveTerminalMarkdownLink({ link, source, spaces = [], panes =
     absPath = cleanRawLinkPath(rawInput, { cwd: fallbackCwd, homeDir, on, windows });
   }
 
-  if (!absPath || !MD_RE.test(absPath)) return null;
-  const anchor = extractMarkdownHeadingAnchor(rawInput);
+  if (!absPath || !VIEWER_LINK_RE.test(absPath)) return null;
+  const anchor = MD_RE.test(absPath) ? extractMarkdownHeadingAnchor(rawInput) : null;
 
   const candidateRoots = [];
   if ((targetSpace.machine ?? null) === on) {

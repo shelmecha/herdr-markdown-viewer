@@ -31,7 +31,7 @@
   <a href="RECIPE.md">Layout recipe</a>
 </p>
 
-A side-by-side Markdown and code viewer for [Herdr Desktop](https://herdr.dev) (`0.1.18+`). Your **Files** tree stays open on the right, and `.md` and code files open in a resizable column beside it.
+A side-by-side Markdown, data, and code viewer for [Herdr Desktop](https://herdr.dev) (`0.1.18+`). Your **Files** tree stays open on the right, and `.md`, `.jsonl`, `.csv`, notebook, and code files open in a resizable column beside it.
 
 ```text
 [ Terminals | Viewer | Files ]
@@ -78,7 +78,10 @@ One capsule of three icons in the viewer header switches the mode. The icons nev
 | Feature | What it does |
 |---|---|
 | **Persistent file tree** | Click a file and it opens beside the tree instead of replacing your folder list. Hovered files prefetch into an in-memory cache, so the click responds at once. Right-click any file, folder, or breadcrumb to copy its path. |
-| **`Ctrl+Click` from the terminal** | `Ctrl+Click` (`Cmd+Click` on macOS) any `.md`, `.markdown`, or `.mdx` path or OSC 8 `file://` link in a terminal to open it in the viewer. Other file types stay on your default editor. |
+| **`Ctrl+Click` from the terminal** | `Ctrl+Click` (`Cmd+Click` on macOS) any `.md`, `.markdown`, `.mdx`, `.mdc`, `.jsonl`, `.ndjson`, `.ipynb`, `.csv`, or `.tsv` path or OSC 8 `file://` link in a terminal to open it in the viewer. Other file types stay on your default editor. |
+| **JSON Lines logs** | `.jsonl` and `.ndjson` files (agent transcripts, event logs) open as a filterable record list with a type chip, time, and summary per line, and the formatted JSON of the selected record below. Invalid lines are marked, and `Copy record` copies the raw line. |
+| **Tables, notebooks, JSON** | `.csv` and `.tsv` open as a table with a pinned header. `.ipynb` notebooks render their Markdown, code, and outputs. Minified `.json` gets a formatted Preview. `.mdc` rule files render as Markdown. Every data file keeps a Source mode. |
+| **Large files** | A text file above 1 MiB opens read-only in pages of 1,000 lines, with previous / next / reload buttons. |
 | **Space-pinned favorites** | Hover a file or folder and click its star to pin it above the tree. Favorites stay with the Space and come back when you recreate the Space in the same folder (not for a Space whose folder is your home folder). |
 | **Mermaid diagrams** | Fenced `mermaid` blocks render as theme-matched vector cards in Preview and Visual, with `1:1` / `Fit` zoom and a `</>` source toggle. |
 | **Outline sidebar** | A collapsible, searchable heading outline. Click a heading to jump to it, and drag the divider to resize the pane. |
@@ -94,7 +97,7 @@ One capsule of three icons in the viewer header switches the mode. The icons nev
 - **Terminal links (`mods/file-viewer/link.js`):** Paths can carry `:line` and `#L10-L20` suffixes, start with `~/`, or come from remote SSH spaces.
 - **Favorites (`mods/files-editor/favorites.js`):** Use `+` to pin the current folder or to pick external files and folders on your local machine. Click a pinned folder to expand it inline, or use **Open as Files root** to keep the main tree on that folder until you reset it. Favorites stay with the Space across tab and terminal folder changes.
 - **Mermaid (`mods/file-viewer/mermaid.js`):** Both ` ```mermaid ` and ` ~~~mermaid ` fences work. Supported diagrams are `flowchart`, `sequenceDiagram`, `stateDiagram-v2`, `classDiagram`, `erDiagram`, and `xychart-beta`. In Visual mode you can edit a diagram inline, and the card falls back to its source while you type.
-- **Large files:** A file longer than 400,000 characters opens truncated and read-only. A Windows line ending (CRLF) counts as one character, and an emoji or other character outside the basic Unicode plane counts as two.
+- **Large files:** A file above 1 MiB is read in pages of 1,000 lines through `hc file read`, so `hc` must be on Herdr's `PATH`; a file with one line over 8 MB cannot be previewed. A table page shows its first 5,000 rows. A file longer than 400,000 characters opens truncated and read-only. A Windows line ending (CRLF) counts as one character, and an emoji or other character outside the basic Unicode plane counts as two.
 - **File tree (`mods/files-editor`):** A hover of `40ms` starts the prefetch. Files reach the viewer over a direct in-memory bus, so a click causes no full-window re-render.
 
 The layout, the two mods, and the things to watch out for are in [RECIPE.md](RECIPE.md).

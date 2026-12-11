@@ -1,3 +1,4 @@
+import * as data from "../mods/file-viewer/data.js";
 import test from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
@@ -117,6 +118,7 @@ function makeIsolatedModHarness({ api, storageMap, failBySpaceSet = () => false,
           herdr: api,
           "fs/promises": {},
           "./markdown.js": md,
+          "./data.js": data,
           "./mermaid.js": mermaidStub,
         },
         sharedGlobal,

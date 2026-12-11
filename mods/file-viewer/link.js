@@ -141,7 +141,8 @@ export async function handleLink(click) {
   } catch (err) {
     if (isSuperseded()) return "handled";
     const msg = String(err ?? "");
-    if (!click?.link?.path || /not a regular file|is a directory|EISDIR/i.test(msg)) return "pass";
+    if (/not a regular file|is a directory|EISDIR/i.test(msg)) return "pass";
+    if (!click?.link?.path && !/too large|exceeds|1 MiB/i.test(msg)) return "pass";
   }
   if (isSuperseded()) return "handled";
 

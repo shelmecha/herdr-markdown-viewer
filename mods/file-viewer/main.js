@@ -1,7 +1,7 @@
 // Side-by-side Markdown & code viewer with icon-driven Preview, Visual (Live Preview), and Source modes.
 import { View, div, svg, image } from "gpui-kit";
-import { v_flex, h_flex, Editor, EditorState, Input, InputState, TextView, ScrollHandle } from "gpui-base";
-import { appHome, home, spaces, panes, focused, checking, readTextFile, writeTextFile, watchFolder, theme, settings, window, props, layout, shared, setShared, run, nextCommand } from "herdr";
+import { v_flex, h_flex, Editor, EditorState, Input, InputState, TextView, ScrollHandle, VirtualListScrollHandle, v_virtual_list, Scrollbar } from "gpui-base";
+import { appHome, home, spaces, panes, focused, checking, hc, readTextFile, writeTextFile, watchFolder, theme, settings, window, props, layout, shared, setShared, run, nextCommand } from "herdr";
 import {
   MD_RE,
   TASK_LINE_RE,
@@ -39,6 +39,10 @@ import {
 import * as fs from "fs/promises";
 import { extractMermaidSource, extractLinkDefinitions, withLinkDefs, fnv1aHex, toggleBoundedSet, deriveMermaidPalette, mermaidCacheKey, scaleSvgForDisplay, compileMermaidSvg } from "./mermaid.js";
 
+import { dataKind, splitJsonlLines, parseRecord, summarizeRecord, prettyJson, parseDelimited, parseDelimitedPage, notebookToMarkdown, filterRecords } from "./data.js";
+
+const PAGE_LINES = 1000;
+const numberLabel = (n) => String(n).replace(/\B(?=(\d{3})+(?!\d))/g, ",");
 const MERMAID_CACHE_MAX = 64;
 const MERMAID_RETRY_DELAY_MS = 1000;
 const mermaidCompileCache = new Map();
@@ -48,8 +52,8 @@ let cacheDirReady = false;
 const BUS_SYM = Symbol.for("herdr.fileViewer.bus.v2");
 const LANG = {
   ts: "js", tsx: "js", mts: "js", cts: "js", jsx: "js", mjs: "js", cjs: "js",
-  toml: "yaml", jsonc: "json", jsonl: "json", svelte: "html", vue: "html",
-  md: "markdown", markdown: "markdown", mdx: "markdown",
+  toml: "yaml", jsonc: "json", jsonl: "json", ndjson: "json", geojson: "json", ipynb: "json", yml: "yaml", svelte: "html", vue: "html",
+  md: "markdown", markdown: "markdown", mdx: "markdown", mdc: "markdown",
   ps1: "sh", psm1: "sh", bash: "sh", zsh: "sh",
 };
 
@@ -231,6 +235,14 @@ export default class FileViewer extends View {
     this.lastSpaceId = undefined;
     this.consumedLinkIdsBySpace = {};
     this.docSeq = 0;
+    this.page = null;
+    this.pageHistory = [];
+    this.tableHead = null;
+    this.data = null;
+    this.hasDataPreview = false;
+    this.listRatio = 0.4;
+    this.splitHeight = 0;
+    this.recordScrollPending = false;
     this.viewerWidth = null;
     this.mermaidSourceOpen = new Set();
     this.mermaidZoomActual = new Set();
@@ -270,8 +282,11 @@ export default class FileViewer extends View {
     } catch {}
 
     if (checking()) return;
+    this.listFocus = cx?.focus_handle?.();
     this.focusHandle = typeof cx?.focus_handle === "function" ? cx.focus_handle() : null;
     try {
+      const ratio = Number(localStorage.getItem("recordListRatio"));
+      if (ratio >= 0.15 && ratio <= 0.85) this.listRatio = ratio;
       const savedStyle = localStorage.getItem("editStyle");
       if (savedStyle === "visual" || savedStyle === "source") this.editStyle = savedStyle;
       this.outlineOpen = localStorage.getItem("outlineOpen") === "1";
@@ -323,6 +338,7 @@ export default class FileViewer extends View {
 
   close() {
     this.alive = false;
+    this.listFocus?.release();
     const bus = getBus();
     if (bus.wakeViewer === this.wakeFn) bus.wakeViewer = null;
     if (bus.onDiskChange === this.diskFn) bus.onDiskChange = null;
@@ -341,6 +357,16 @@ export default class FileViewer extends View {
   }
 
   releaseEditors() {
+    this.detailEditor?.release();
+    this.detailEditor = null;
+    this.recordFilter?.release();
+    this.recordFilter = null;
+    this.recordScroll?.release();
+    this.recordScroll = null;
+    this.data = null;
+    this.splitDrag = null;
+    this.recordCopied = false;
+    this.pathCopied = false;
     this.sourceEditor?.release();
     this.sourceEditor = null;
     this.blockEditor?.release();
@@ -414,14 +440,19 @@ export default class FileViewer extends View {
 
   copyCurrentPath(fullPath, cx) {
     if (!fullPath) return;
-    cx.write_to_clipboard(fullPath);
-    this.pathCopied = true;
-    const stamp = (this.pathCopiedStamp = (this.pathCopiedStamp || 0) + 1);
+    this.copyWithFeedback(fullPath, "pathCopied", cx);
+  }
+
+  copyWithFeedback(text, flag, cx) {
+    cx.write_to_clipboard(text);
+    this[flag] = true;
+    const stamp = Symbol(flag), load = this.loadSeq;
+    this[flag + "Stamp"] = stamp;
     cx.notify();
     cx.spawn(async (acx) => {
       await acx.sleep(1400);
-      if (this.pathCopiedStamp !== stamp) return;
-      this.pathCopied = false;
+      if (!this.alive || this.loadSeq !== load || this[flag + "Stamp"] !== stamp) return;
+      this[flag] = false;
       acx.notify();
     });
   }
@@ -445,7 +476,7 @@ export default class FileViewer extends View {
         const paths = [...pendingPaths];
         pendingPaths.clear();
         if (!this.alive || paths.length === 0) continue;
-        if (!this.loadedEntry || this.loadedEntry.on) continue;
+        if (!this.loadedEntry || this.loadedEntry.on || this.page || this.loading) continue;
         const entryBefore = this.loadedEntry, seqBefore = this.loadSeq, keyBefore = this.loadedKey;
         const myRefresh = ++this.refreshToken, epochBefore = bus.watchEpoch;
         const wopts = { windows: this.isWinEntry(entryBefore) };
@@ -473,7 +504,7 @@ export default class FileViewer extends View {
   }
 
   applyExternalDiskSnapshot(fresh, entry, cx, epoch = getBus().watchEpoch) {
-    if (!entry) return;
+    if (!entry || this.page) return;
     if (!entry.on) {
       const bus = getBus();
       const ck = this.cacheKey(entry);
@@ -499,7 +530,7 @@ export default class FileViewer extends View {
   }
 
   checkDiskChangeWhileEditing(cx) {
-    if (!this.loadedEntry || checking()) return;
+    if (!this.loadedEntry || this.page || this.loading || checking()) return;
     const entry = this.loadedEntry, seqBefore = this.loadSeq, keyBefore = this.loadedKey;
     const myRefresh = ++this.refreshToken, epochBefore = getBus().watchEpoch;
     const fullPath = joinPath(entry.root, entry.path, { windows: this.isWinEntry(entry) });
@@ -554,6 +585,7 @@ export default class FileViewer extends View {
 
   // Apply a freshly read disk text to a CLEAN buffer (watch event, Space return, re-click).
   applyFreshText(fresh, entry, cx, epoch = getBus().watchEpoch) {
+    if (this.page) return;
     const clearDoc = (message) => {
       this.releaseEditors();
       this.diskText = null;
@@ -578,21 +610,21 @@ export default class FileViewer extends View {
     this.externalChange = null;
     this.pendingDiskReload = false;
     this.loading = false;
-    this.applyLoadedText(fresh, false);
+    this.applyLoadedText(fresh, false, cx);
     if (this.sourceEditor && this.sourceReadonly !== !this.canEdit) {
       this.sourceEditor.release();
       this.sourceEditor = null;
     }
     if (this.sourceEditor) {
       this.sourceEditor.set_value(this.workingText);
-    } else if (!MD_RE.test(entry.path) || (this.viewMode === "edit" && (this.editStyle === "source" || !this.canEdit))) {
+    } else if ((!MD_RE.test(entry.path) && this.viewMode === "edit") || (this.viewMode === "edit" && (this.editStyle === "source" || !this.canEdit))) {
       this.ensureSourceEditor();
     }
     cx.notify();
   }
 
   refreshCleanBufferFromDisk(cx) {
-    if (!this.loadedEntry || this.dirty || this.blockEditor !== null || checking()) return;
+    if (!this.loadedEntry || this.page || this.loading || this.dirty || this.blockEditor !== null || checking()) return;
     const entry = this.loadedEntry, seqBefore = this.loadSeq, keyBefore = this.loadedKey;
     // Overlapping clean refreshes must never resolve out of order.
     const myRefresh = ++this.refreshToken, epochBefore = getBus().watchEpoch;
@@ -610,7 +642,7 @@ export default class FileViewer extends View {
     try { this.fileWatch?.cancel(); } catch {}
     this.fileWatch = null;
     const token = this.fileWatchToken = Symbol("fileWatch");
-    if (!entry?.root || !entry?.path || entry.on || checking()) return;
+    if (!entry?.root || !entry?.path || entry.on || this.page || checking()) return;
     const keyForEntry = this.loadedKey;
     const wopts = { windows: this.isWinEntry(entry) };
     const fullPath = joinPath(entry.root, entry.path, wopts), dirPath = parentDir(fullPath, wopts);
@@ -655,6 +687,11 @@ export default class FileViewer extends View {
       for (;;) {
         const cmd = await nextCommand();
         if (!this.alive) break;
+        if (dataKind(this.loadedEntry?.path) && ["toggle-mode", "preview", "edit-source", "edit-visual", "activate-first"].includes(cmd)) {
+          if (cmd === "edit-source" || (cmd === "toggle-mode" && this.viewMode === "preview")) this.showDataSource(cx);
+          else if (cmd === "preview" || cmd === "toggle-mode") this.showDataPreview(cx);
+          continue;
+        }
         if (cmd === "toggle-mode") {
           if (this.viewMode === "preview") {
             this.enterEditMode(this.editStyle, cx);
@@ -877,7 +914,10 @@ export default class FileViewer extends View {
       this.sourceEditor.on("change", (_e, cx) => {
         if (!this.sourceEditor) return;
         this.workingText = this.sourceEditor.value();
-        if (this.viewMode === "edit" && this.editStyle === "source" && !this.outlineOpen) {
+        const kind = dataKind(this.loadedEntry?.path);
+        if (kind) {
+          this.parsedDocDirty = false;
+        } else if (this.viewMode === "edit" && this.editStyle === "source" && !this.outlineOpen) {
           this.parsedDocDirty = true;
         } else {
           this.parsedDoc = parseMarkdownBlocks(this.workingText);
@@ -894,7 +934,7 @@ export default class FileViewer extends View {
   }
 
   ensureParsedDoc() {
-    if (this.parsedDocDirty) {
+    if (this.parsedDocDirty && !dataKind(this.loadedEntry?.path)) {
       this.parsedDoc = parseMarkdownBlocks(this.workingText);
       this.parsedDocDirty = false;
     }
@@ -1123,7 +1163,7 @@ export default class FileViewer extends View {
     cx.notify();
   }
 
-  applyLoadedText(rawText, resetMode) {
+  applyLoadedText(rawText, resetMode, cx = null) {
     this.commitActiveBlock();
     this.eol = detectEol(rawText);
     this.diskText = rawText;
@@ -1133,8 +1173,9 @@ export default class FileViewer extends View {
     const lastUnit = lf.charCodeAt(399999);
     const cut = lastUnit >= 0xd800 && lastUnit <= 0xdbff ? 399999 : 400000;
     this.workingText = truncated ? lf.slice(0, cut) + "\n… (file truncated)" : lf;
-    this.canEdit = !this.loadedEntry?.on && !truncated;
-    this.parsedDoc = parseMarkdownBlocks(this.workingText);
+    this.canEdit = !this.page && !this.loadedEntry?.on && !truncated;
+    const kind = dataKind(this.loadedEntry?.path);
+    this.parsedDoc = kind ? { leading: "", blocks: [] } : parseMarkdownBlocks(this.workingText);
     this.parsedDocDirty = false;
     this.presentation = null;
     this.outlineCache = null;
@@ -1143,6 +1184,11 @@ export default class FileViewer extends View {
     this.externalChange = null;
     this.pendingDiskReload = false;
     this.docSeq++;
+    this.hasDataPreview = false;
+    if (kind && cx) {
+      this.prepareData(kind, cx, resetMode);
+      return;
+    }
     if (resetMode && this.loadedEntry) {
       this.viewMode = MD_RE.test(this.loadedEntry.path) ? "preview" : "edit";
     }
@@ -1157,6 +1203,7 @@ export default class FileViewer extends View {
       loadedKey: this.loadedKey, loadedEntry: this.loadedEntry, diskText: this.diskText, eol: this.eol,
       workingText: this.workingText, parsedDoc: this.parsedDoc, dirty: this.dirty, canEdit: this.canEdit,
       viewMode: this.viewMode, editStyle: this.editStyle, fileError: this.fileError, note: this.note,
+      page: this.page, pageHistory: this.pageHistory, hasDataPreview: this.hasDataPreview,
       externalChange: this.externalChange, loadedSeqStamp: this.loadedSeqStamp,
     };
   }
@@ -1169,6 +1216,7 @@ export default class FileViewer extends View {
       loadedKey: saved.loadedKey, loadedEntry: saved.loadedEntry, diskText: saved.diskText, eol: saved.eol,
       workingText: saved.workingText, parsedDoc: saved.parsedDoc, dirty: saved.dirty, canEdit: saved.canEdit,
       viewMode: saved.viewMode, editStyle: saved.editStyle, fileError: saved.fileError, note: saved.note,
+      page: saved.page, pageHistory: saved.pageHistory, hasDataPreview: saved.hasDataPreview,
       externalChange: saved.externalChange ?? null, loadedSeqStamp: saved.loadedSeqStamp,
     });
     this.parsedDocDirty = false;
@@ -1178,7 +1226,17 @@ export default class FileViewer extends View {
     this.loading = false;
     this.docSeq++;
     const entry = this.loadedEntry;
-    if (entry && !this.fileError && (!MD_RE.test(entry.path) || (this.viewMode === "edit" && this.editStyle === "source"))) {
+    if (entry && !this.fileError && dataKind(entry.path)) {
+      // Space restoration runs inside render; allocate native state in the next task.
+      const seq = this.loadSeq;
+      cx.spawn(async (acx) => {
+        await acx.sleep(0);
+        if (!this.alive || this.loadSeq !== seq) return;
+        this.prepareData(dataKind(entry.path), acx, false);
+        if (this.viewMode === "edit") this.ensureSourceEditor();
+        acx.notify();
+      });
+    } else if (entry && !this.fileError && (!MD_RE.test(entry.path) || (this.viewMode === "edit" && this.editStyle === "source"))) {
       this.ensureSourceEditor();
     }
     this.watchOpenFileDir(entry, cx);
@@ -1195,6 +1253,8 @@ export default class FileViewer extends View {
     }
     this.releaseEditors();
     this.activeSpaceId = spaceId;
+    this.page = null;
+    this.hasDataPreview = false;
     this.pendingSwitch = null;
     this.confirmClose = false;
     const saved = spaceId ? this.spaceBuffers.get(spaceId) : null;
@@ -1227,6 +1287,10 @@ export default class FileViewer extends View {
 
   loadEntry(entry, cx, { bypassCache = false } = {}) {
     const reqSeq = ++this.loadSeq;
+    this.page = null;
+    this.pageHistory = [];
+    this.tableHead = null;
+    this.hasDataPreview = false;
     this.loadedSpaceId = activeSpace()?.id ?? null;
     this.releaseEditors();
     this.pendingSwitch = null;
@@ -1279,14 +1343,14 @@ export default class FileViewer extends View {
       && bus.cacheEpoch?.get(ck) === bus.watchEpoch;
     const cached = useCache && !entry.on && !bypassCache && (recentlyFetched || watchedByTree) ? bus.cache.get(ck) : undefined;
 
-    if (typeof cached === "string" && cached.length <= 16000) {
+    if (!dataKind(entry.path) && typeof cached === "string" && cached.length <= 16000) {
       bus.freshAt?.delete(ck);
       this.applyLoadedText(cached, true);
       this.loading = false;
       if (entry.anchor) this.openAnchor(entry.anchor, cx);
       if (!isMd) {
         cx.spawn(async (cx) => {
-          if (this.loadSeq !== reqSeq) return;
+          if (!this.alive || this.loadSeq !== reqSeq) return;
           this.ensureSourceEditor();
           cx.notify();
         });
@@ -1298,7 +1362,21 @@ export default class FileViewer extends View {
     this.loading = true;
     cx.spawn(async (cx) => {
       try {
-        const text = await readTextFile(joinPath(entry.root, entry.path, { windows: this.isWinEntry(entry) }), { on: entry.on });
+        const path = joinPath(entry.root, entry.path, { windows: this.isWinEntry(entry) });
+        let text;
+        try {
+          text = await readTextFile(path, { on: entry.on });
+        } catch (readError) {
+          if (!this.alive || this.loadSeq !== reqSeq) return;
+          const result = dataKind(entry.path) === "notebook"
+            ? await this.readAllPages(path, entry.on, readError)
+            : await this.readPage(path, entry.on, 1, readError);
+          if (!this.alive || this.loadSeq !== reqSeq) return;
+          this.page = result.page;
+          text = result.text;
+          this.watchOpenFileDir(null, cx);
+          cacheDrop(bus, ck);
+        }
         if (!this.alive || this.loadSeq !== reqSeq) return;
         if (text === null) {
           this.fileError = "This file is no longer available";
@@ -1308,17 +1386,17 @@ export default class FileViewer extends View {
           this.fileError = "Binary file · no text preview";
           return;
         }
-        if (useCache) cachePut(bus, ck, text, epochAtStart);
-        this.applyLoadedText(text, true);
+        if (useCache && !this.page) cachePut(bus, ck, text, epochAtStart);
+        this.applyLoadedText(text, true, cx);
         if (entry.anchor) this.openAnchor(entry.anchor, cx);
-        if (!isMd) this.ensureSourceEditor();
-      } catch {
-        if (this.alive && this.loadSeq === reqSeq) {
-          this.fileError = "Cannot preview this file (binary, too large, or unreadable)";
-        }
+        if (!isMd && this.viewMode === "edit") this.ensureSourceEditor();
+      } catch (error) {
+        if (this.alive && this.loadSeq === reqSeq) this.fileError = error?.viewerMessage || "Cannot preview this file (binary, too large, or unreadable)";
       } finally {
-        if (this.loadSeq === reqSeq) this.loading = false;
-        cx.notify();
+        if (this.alive && this.loadSeq === reqSeq) {
+          this.loading = false;
+          cx.notify();
+        }
       }
     });
   }
@@ -1326,6 +1404,7 @@ export default class FileViewer extends View {
   // `afterSave(cx, spaceId, live)` runs once the write lands; `live` is false when the user
   // switched Spaces while the write was in flight.
   save(cx, afterSave, { expectedOverride = undefined } = {}) {
+    if (this.page) return;
     // A second Ctrl+S during an in-flight write would send a stale `expected` and report a false conflict.
     if (this.saving) {
       if (afterSave) this.queuedAfterSave = afterSave;
@@ -1572,6 +1651,7 @@ export default class FileViewer extends View {
 
   // `#heading-slug` links: jump to the heading block (activating it in Visual mode).
   openAnchor(rawSlug, cx) {
+    if (dataKind(this.loadedEntry?.path)) return;
     this.ensureParsedDoc();
     let slug = String(rawSlug ?? "");
     try { slug = decodeURIComponent(slug); } catch {}
@@ -2089,7 +2169,7 @@ export default class FileViewer extends View {
 
   markdownPresentation() {
     this.ensureParsedDoc();
-    const text = this.workingText;
+    const text = this.data?.kind === "notebook" ? this.data.markdown : this.workingText;
     if (this.presentation && this.presentation.text === text && this.presentation.docSeq === this.docSeq) {
       return this.presentation;
     }
@@ -2260,7 +2340,8 @@ export default class FileViewer extends View {
       plainStart = idx + 1;
       const status = TASK_STATES[task[2]];
       const checked = task[2].toLowerCase() === "x";
-      const label = status?.[1] ?? (this.canEdit ? (checked ? "Mark task incomplete" : "Mark task complete")
+      const interactive = this.canEdit && this.data?.kind !== "notebook";
+      const label = status?.[1] ?? (interactive ? (checked ? "Mark task incomplete" : "Mark task complete")
         : checked ? "Completed" : "Incomplete");
       const box = div().id(`task-${id}-${idx}`).mt(2).size(15).flex_none().rounded(4).flex()
         .items_center().justify_center().text_size(11).font_semibold().accessibility_label(label).tooltip(label)
@@ -2268,7 +2349,7 @@ export default class FileViewer extends View {
           .child(svg("mods/file-viewer/check.svg").size(10).flex_none()))
         .when(!checked, (el) => el.bg(t.raised ?? t.surface).border_1().border_color(t.border))
         .when(Boolean(status), (el) => el.text_color(t[status[2]] ?? t.muted).child(status[0]))
-        .when(!status && this.canEdit, (el) => el.cursor_pointer().hover((st) => st.border_color(t.accent))
+        .when(!status && interactive, (el) => el.cursor_pointer().hover((st) => st.border_color(t.accent))
           .on_click((_e, cx) => { cx.stop_propagation(); this.toggleTaskCheckbox(topIndex, startLine + idx, cx, depth); }));
       const indent = Math.min(8, task[1].match(/^[ \t]*/)[0].replaceAll("\t", "    ").length);
       list.child(h_flex().w_full().min_w(0).pl(indent * 6).gap(8).items_start().child(box)
@@ -2338,6 +2419,382 @@ export default class FileViewer extends View {
     return rows;
   }
 
+  async readPage(path, machine, first, originalError) {
+    const args = ["file", "read", path, "--offset", String(first), "--limit", String(PAGE_LINES)];
+    if (machine) args.push("--on", machine);
+    let result;
+    try {
+      result = await hc(args);
+      if (result.code !== 0) throw new Error(result.stderr || "File read failed");
+    } catch (error) {
+      const message = String(error?.message ?? error);
+      const fail = (text) => Object.assign(new Error(text), { viewerMessage: text });
+      if (/not_text|not UTF-?8|binary|nul byte/i.test(message)) throw fail("Binary file · no text preview");
+      if (/not_found|no file /i.test(message)) throw fail("This file is no longer available");
+      if (/over 8 MB|too large|exceed/i.test(message)) throw fail("File is too large to preview");
+      throw originalError ?? error;
+    }
+    const text = result.stdout;
+    if (text.includes("\0")) throw Object.assign(new Error("binary"), { viewerMessage: "Binary file · no text preview" });
+    const meta = /^\[hc\] lines ([\d,]+)[-–]([\d,]+) of ([\d,]+)\s*$/m.exec(result.stderr);
+    if (meta) {
+      const [start, last, total] = meta.slice(1).map(s => Number(s.replaceAll(",", "")));
+      if (start !== first || last < start || last > total) throw Object.assign(new Error("page"), { viewerMessage: "File changed on disk · reload" });
+      return { text, page: { first: start, last, total } };
+    }
+    if (first !== 1) throw Object.assign(new Error("page"), { viewerMessage: "File changed on disk · reload" });
+    const total = text ? text.split("\n").length - Number(text.endsWith("\n")) : 0;
+    return { text, page: { first: 1, last: total, total } };
+  }
+
+  // A notebook is one JSON document, so it needs every line: join the pages (about 48 MB at most).
+  async readAllPages(path, machine, originalError) {
+    let text = "", next = 1, total = 0;
+    for (let call = 0; call < 6; call++) {
+      const args = ["file", "read", path, "--offset", String(next)];
+      if (machine) args.push("--on", machine);
+      const result = await hc(args);
+      if (result.code !== 0) return this.readPage(path, machine, 1, originalError);
+      text += result.stdout;
+      const meta = /^\[hc\] lines ([\d,]+)[-–]([\d,]+) of ([\d,]+)\s*$/m.exec(result.stderr);
+      if (!meta) {
+        total = text ? text.split("\n").length - Number(text.endsWith("\n")) : 0;
+        return { text, page: { first: 1, last: total, total, whole: true } };
+      }
+      const [, last, all] = meta.slice(1).map(n => Number(n.replaceAll(",", "")));
+      total = all;
+      if (last >= all) return { text, page: { first: 1, last: all, total: all, whole: true } };
+      next = last + 1;
+    }
+    return this.readPage(path, machine, 1, originalError);
+  }
+
+  changePage(first, cx) {
+    if (!this.page || this.loading) return;
+    const entry = this.loadedEntry, old = this.page;
+    const seq = ++this.loadSeq;
+    const path = joinPath(entry.root, entry.path, { windows: this.isWinEntry(entry) });
+    this.loading = true;
+    cx.notify();
+    cx.spawn(async (acx) => {
+      try {
+        const { text, page } = await this.readPage(path, entry.on, first);
+        if (!this.alive || seq !== this.loadSeq) return;
+        if (first > old.first) this.pageHistory.push(old.first);
+        else if (first < old.first) this.pageHistory.pop();
+        this.releaseEditors();
+        this.page = page;
+        this.fileError = null;
+        this.applyLoadedText(text, false, acx);
+        if (this.viewMode === "edit") this.ensureSourceEditor();
+      } catch (err) {
+        if (this.alive && seq === this.loadSeq) this.fileError = err?.viewerMessage || "Cannot read this page";
+      } finally {
+        if (this.alive && seq === this.loadSeq) {
+          this.loading = false;
+          acx.notify();
+        }
+      }
+    });
+  }
+
+  renderPageStrip(t) {
+    const { first, last, total, whole } = this.page;
+    return h_flex().h(28).flex_none().px(12).gap(4).border_b_1().border_color(t.border)
+      .child(div().flex_1().truncate().font_family("monospace").text_size(11.5).text_color(t.dim)
+        .child(whole ? numberLabel(total) + " lines · large file, read-only"
+          : "Lines " + numberLabel(first) + "–" + numberLabel(last) + " of " + numberLabel(total)))
+      .child(this.dataButton("prev-page", "chevron-left", "Previous page", t, !this.loading && first > 1,
+        cx => this.changePage(this.pageHistory.at(-1) ?? Math.max(1, first - PAGE_LINES), cx)))
+      .child(this.dataButton("next-page", "chevron-right", "Next page", t, !this.loading && last < total,
+        cx => this.changePage(last + 1, cx)))
+      .child(this.dataButton("reload-page", "discard", "Reload", t, !this.loading,
+        cx => this.fileError || whole ? this.loadEntry(this.loadedEntry, cx, { bypassCache: true }) : this.changePage(first, cx)));
+  }
+
+  dataButton(id, icon, label, t, enabled, action) {
+    return div().id(id).size(24).flex_none().rounded(5).flex().items_center().justify_center()
+      .accessibility_label(label).tooltip(label).text_color(enabled ? t.muted : t.dim)
+      .when(!enabled, el => el.opacity(0.45))
+      .when(enabled, el => el.cursor_pointer().hover(st => st.bg(t.hover))
+        .on_click((_e, cx) => action(cx)))
+      .child(svg("mods/file-viewer/" + icon + ".svg").size(14));
+  }
+
+  showDataSource(cx) {
+    this.viewMode = "edit";
+    this.ensureSourceEditor();
+    cx.notify();
+  }
+
+  showDataPreview(cx) {
+    const kind = dataKind(this.loadedEntry?.path);
+    if (!kind || this.loading || this.fileError) return;
+    if (this.data?.seq !== this.docSeq) this.prepareData(kind, cx, false, this.hasDataPreview);
+    if (!this.hasDataPreview) return;
+    this.sourceEditor?.blur();
+    this.viewMode = "preview";
+    this.focusHandle?.focus();
+    cx.notify();
+  }
+
+  prepareData(kind, cx, resetMode, edited = false) {
+    // Source can be clipped. Inspect the complete raw page until an editable buffer changes.
+    const text = this.dirty ? this.workingText : (this.diskText ?? this.workingText);
+    const previous = this.data;
+    const data = this.data = { kind, seq: this.docSeq };
+    this.hasDataPreview = true;
+    if (kind === "json") {
+      // The Preview control is decided when the file loads, so it never appears or leaves while typing.
+      const pretty = prettyJson(text);
+      if (edited) this.setDetail(pretty ?? "Invalid JSON · open Source to fix it", true);
+      else {
+        this.hasDataPreview = pretty !== null && pretty !== toLF(text).trimEnd();
+        if (this.hasDataPreview) this.setDetail(pretty, true);
+      }
+    } else if (kind === "notebook") {
+      data.markdown = notebookToMarkdown(text);
+      if (data.markdown !== null) {
+        this.parsedDoc = parseMarkdownBlocks(data.markdown);
+        this.parsedDocDirty = false;
+        this.markdownPresentation();
+      }
+    } else if (kind === "table") {
+      const delimiter = /\.tsv$/i.test(this.loadedEntry.path) ? "\t" : null;
+      // Later pages of a large file reuse the first page's header and delimiter.
+      const first = this.page?.first ?? 1;
+      if (first > 1 && this.tableHead) {
+        const part = parseDelimitedPage(text, { cursor: { ...this.tableHead, pending: "", offset: 0 } });
+        data.table = { header: part.header, rows: part.rows, delimiter: part.delimiter, truncated: part.truncated };
+        data.rowOffset = first - 2;
+      } else {
+        data.table = parseDelimited(text, { delimiter });
+        data.rowOffset = 0;
+        this.tableHead = { header: data.table.header, delimiter: data.table.delimiter };
+      }
+      const { header, rows } = data.table;
+      const sample = rows.slice(0, 200);
+      const columns = rows.reduce((n, row) => Math.max(n, row.length), header.length);
+      data.columns = Array.from({ length: columns }, (_, i) => {
+        const values = sample.map(row => row[i] ?? "");
+        const filled = values.filter(v => v.trim());
+        const width = Math.max(6, Math.min(40, Math.max((header[i] ?? "").length, ...values.map(v => v.length))));
+        return { width: width * 8 + 16, numeric: filled.length > 0 && filled.every(v => /^[+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?$/i.test(v.trim())) };
+      });
+    } else {
+      data.lines = splitJsonlLines(text, this.page?.first ?? 1);
+      data.memo = new Map();
+      data.invalid = 0;
+      this.recordScroll ??= VirtualListScrollHandle.new();
+      if (!this.recordFilter) {
+        this.recordFilter = InputState.new({ placeholder: "Filter records" });
+        this.recordFilter.on("change", (_e, ecx) => this.filterData(ecx));
+      }
+      // A disk refresh (a log that grows) keeps the selected line and the scroll position.
+      const keep = previous?.kind === "jsonl" ? previous.lines[previous.indices?.[previous.selection]]?.line : undefined;
+      this.filterData(cx, keep);
+      this.countInvalid(data, cx);
+    }
+    if (!this.hasDataPreview) this.viewMode = "edit";
+    else if (resetMode) this.viewMode = "preview";
+  }
+
+  countInvalid(data, cx) {
+    const load = this.loadSeq;
+    cx.spawn(async (acx) => {
+      let next = 0, invalid = 0;
+      while (next < data.lines.length) {
+        await acx.sleep(1);
+        if (!this.alive || this.loadSeq !== load || this.data !== data || this.docSeq !== data.seq) return;
+        const start = Date.now();
+        do {
+          const row = data.lines[next++];
+          if (!(data.memo.get(row.line) ?? parseRecord(row.raw)).ok) invalid++;
+        } while (next < data.lines.length && Date.now() - start < 6);
+        if (invalid !== data.invalid) { data.invalid = invalid; acx.notify(); }
+      }
+    });
+  }
+
+  filterData(cx, keepLine) {
+    const data = this.data;
+    if (data?.kind !== "jsonl") return;
+    const line = keepLine ?? data.lines[data.indices?.[data.selection]]?.line;
+    data.query = this.recordFilter.value();
+    data.indices = filterRecords(data.lines, data.query);
+    const retained = line === undefined ? -1 : data.indices.findIndex(i => data.lines[i].line === line);
+    this.selectRecord(retained < 0 ? 0 : retained, keepLine !== undefined && retained >= 0 ? false : true);
+    cx.notify();
+  }
+
+  setDetail(text, cap = false) {
+    const note = "\n… (record truncated)";
+    const value = cap && text.length > 400000 ? text.slice(0, 400000 - note.length) + note : text;
+    if (!this.detailEditor) this.detailEditor = EditorState.new({ language: "json", readonly: true, soft_wrap: true,
+      folding: true, line_numbers: false, value, syntax: this.editorSyntax() });
+    else this.detailEditor.set_value(value);
+  }
+
+  selectRecord(index, scroll) {
+    const data = this.data;
+    data.selection = Math.max(0, Math.min(index, data.indices.length - 1));
+    const row = data.lines[data.indices[data.selection]];
+    this.recordCopied = false;
+    if (!row) return;
+    this.setDetail(prettyJson(row.raw) ?? row.raw, true);
+    // Count UTF-8 bytes without depending on browser TextEncoder in QuickJS.
+    let bytes = 0;
+    for (const c of row.raw) {
+      const n = c.codePointAt(0);
+      bytes += n <= 0x7f ? 1 : n <= 0x7ff ? 2 : n <= 0xffff ? 3 : 4;
+    }
+    data.size = bytes < 1024 ? bytes + " B" : (bytes / 1024).toFixed(1) + " KB";
+    if (scroll === "reveal") this.revealRecord(data.selection);
+    else if (scroll) this.centerRecord();
+  }
+
+  centerRecord() {
+    // The list is 0px tall until its first size report; a scroll request made then lands a row off.
+    this.recordScrollPending = !this.splitHeight;
+    if (this.recordScrollPending) return;
+    const index = this.data?.selection ?? 0;
+    this.recordScroll.scroll_to_item(index, index > 0 ? "center" : "top");
+  }
+
+  revealRecord(index) {
+    // "top" is the list's nearest-edge reveal: it moves only when the row is outside the viewport.
+    this.recordScroll.scroll_to_item(index, "top");
+  }
+
+  recordKey(e, cx) {
+    const data = this.data;
+    if (!this.listFocus?.is_focused() || !data.indices.length) return;
+    const step = Math.max(1, Math.floor(this.recordScroll.viewport_size().height / 28));
+    const moves = { up: -1, down: 1, pageup: -step, pagedown: step, home: -data.indices.length, end: data.indices.length };
+    if (!(e.keystroke in moves)) return;
+    cx.stop_propagation();
+    this.selectRecord(data.selection + moves[e.keystroke], "reveal");
+    cx.notify();
+  }
+
+  recordRow(data, index, t, gutter) {
+    const { line, raw } = data.lines[data.indices[index]];
+    let info = data.memo.get(line);
+    if (!info) {
+      const parsed = parseRecord(raw);
+      info = parsed.ok ? { ok: true, ...summarizeRecord(parsed.value) }
+        : { ok: false, label: "invalid", time: "", preview: raw.slice(0, 200) };
+      data.memo.set(line, info);
+    }
+    return h_flex().id("record-" + line).h(28).px(12).gap(8).items_center().min_w(0)
+      .when(index === data.selection, el => el.bg(t.selected))
+      .when(index !== data.selection, el => el.hover(st => st.bg(t.hover)))
+      .child(div().w(gutter).flex_none().text_right().font_family("monospace").text_color(t.dim).child(String(line)))
+      .child(div().max_w(160).px(5).rounded(5).bg(t.raised).text_size(11.5).truncate()
+        .text_color(info.ok ? t.muted : t.ansi1).child(info.label))
+      .when(Boolean(info.time), el => el.child(div().flex_none().font_family("monospace").text_color(t.dim).child(info.time)))
+      .child(div().flex_1().min_w(0).truncate().child(info.preview));
+  }
+
+  renderDataPreview(state) {
+    const { t } = state, data = this.data;
+    if (data.kind === "json") return Editor.new(this.detailEditor).flex_1().min_h(0);
+    if (data.kind === "table") return this.renderTable(data, t);
+    if (data.kind === "notebook") {
+      if (data.markdown === null) return div().p(12).text_color(t.dim)
+        .child(this.page ? "Notebook preview needs the complete file. Open Source to read this page." : "Invalid notebook · open Source to inspect the JSON");
+      return v_flex().id("viewer-notebook").flex_1().min_h(0).overflow_y_scrollbar().px(20).py(16).gap(10)
+        .children(this.renderMarkdownRows(state));
+    }
+    const total = numberLabel(data.lines.length);
+    const count = data.query ? numberLabel(data.indices.length) + " of " + total : total + " records";
+    const selected = data.lines[data.indices[data.selection]];
+    const gutter = String(data.lines.at(-1)?.line ?? 1).length * 8;
+    if (this.recordScrollPending && this.splitHeight > 0) this.centerRecord();
+    return v_flex().flex_1().min_h(0).text_size(12)
+      .child(h_flex().h(32).px(12).gap(6).flex_none().border_b_1().border_color(t.border)
+        .child(svg("mods/file-viewer/search.svg").size(14).text_color(t.dim))
+        .child(div().flex_1().min_w(0).on_key_down((e, cx) => {
+          if (e.keystroke === "escape") {
+            cx.stop_propagation();
+            this.recordFilter.set_value("");
+            this.filterData(cx);
+          }
+        }).child(Input.new(this.recordFilter)))
+        .child(div().font_family("monospace").text_color(t.dim).child(count))
+        .when(data.invalid > 0, el => el.child(div().font_family("monospace").text_color(t.ansi1).child(" · " + numberLabel(data.invalid) + " invalid"))))
+      .when(!selected, el => el.child(div().p(12).text_color(t.dim)
+        .child(data.query ? 'No records match "' + data.query + '"' : "No records")))
+      .when(Boolean(selected), el => el.child(v_flex().flex_1().min_h(0)
+        .on_size_change(({ height }, cx) => {
+          if (this.splitHeight === height) return;
+          this.splitHeight = height;
+          cx.notify();
+        })
+        .child(v_flex().id("record-list-focus").relative().min_h(0).overflow_hidden().flex_none()
+          .h(Math.max(0, this.splitHeight / (settings()?.zoom || 1) - 5) * this.listRatio)
+          .track_focus(this.listFocus).on_key_down((e, cx) => this.recordKey(e, cx))
+          .child(v_virtual_list("record-list", data.indices.length, 28,
+            i => String(data.lines[data.indices[i]].line),
+            range => data.indices.slice(range.start, range.end).map((_, i) => this.recordRow(data, range.start + i, t, gutter)))
+            .size_full().track_scroll(this.recordScroll)
+            .on_item_click((key, cx) => {
+              if (this.data !== data) return;
+              const i = data.indices.findIndex(index => String(data.lines[index].line) === key);
+              if (i < 0) return;
+              this.listFocus.focus();
+              this.selectRecord(i, false);
+              cx.notify();
+            }))
+          .child(Scrollbar.vertical("record-list").absolute().inset_0()))
+        .child(div().id("record-splitter").h(5).flex_none().flex().items_center().cursor_row_resize()
+          .tooltip("Drag to resize record list")
+          .on_mouse_down("left", (e, cx) => {
+            cx.stop_propagation();
+            this.splitDrag = { y: e.position.y, ratio: this.listRatio };
+          })
+          .on_window_mouse_move((e, cx) => {
+            if (!this.splitDrag || !this.splitHeight) return;
+            this.listRatio = Math.max(0.15, Math.min(0.85,
+              this.splitDrag.ratio + (e.position.y - this.splitDrag.y) / this.splitHeight));
+            cx.notify();
+          })
+          .on_window_mouse_up("left", () => {
+            if (!this.splitDrag) return;
+            this.splitDrag = null;
+            localStorage.setItem("recordListRatio", String(this.listRatio));
+          }).child(div().h(1).w_full().bg(t.border)))
+        .child(h_flex().h(28).flex_none().px(12).gap(4)
+          .child(div().flex_1().font_family("monospace").text_color(t.dim)
+            .child("Line " + numberLabel(selected.line) + " · " + data.size))
+          .when(this.recordCopied, bar => bar.child(div().text_size(11.5).text_color(t.dim).child("Copied")))
+          .child(this.dataButton("copy-record", this.recordCopied ? "check" : "copy",
+            this.recordCopied ? "Copied" : "Copy record", t, true, cx => this.copyWithFeedback(selected.raw, "recordCopied", cx))))
+        .child(Editor.new(this.detailEditor).flex_1().min_h(0))));
+  }
+
+  renderTable(data, t) {
+    const { header, rows, truncated } = data.table;
+    const offset = data.rowOffset ?? 0;
+    const gutter = Math.max(28, String(offset + rows.length).length * 8 + 16);
+    const width = data.columns.reduce((w, col) => w + col.width, gutter);
+    const row = (fields, index) => h_flex().w(width).h(28).flex_none().font_family("monospace").text_size(12)
+      .when(index < 0, el => el.bg(t.raised).border_b_1().border_color(t.border))
+      .child(div().w(gutter).pr(6).flex_none().text_right().text_color(t.dim).child(index < 0 ? "" : String(offset + index + 1)))
+      .children(data.columns.map((col, i) => div().w(col.width).px(8).flex_none().truncate()
+        .when(col.numeric, cell => cell.text_right()).tooltip(fields[i] ?? "").child((fields[i] ?? "").replace(/\r?\n/g, " "))));
+    return v_flex().flex_1().min_h(0)
+      .child(div().h(28).px(12).flex_none().flex().items_center().font_family("monospace").text_size(11.5).text_color(t.dim)
+        .child(numberLabel(rows.length) + " rows · " + data.columns.length + " columns" + (truncated ? " · first 5,000 shown" : "")))
+      .child(v_flex().id("table-horizontal").flex_1().min_h(0).min_w(0).overflow_x_scrollbar()
+        .child(v_flex().w(width).h_full().min_h(0).flex_none()
+          .child(row(header, -1))
+          .child(v_flex().relative().flex_1().min_h(0)
+            .child(v_virtual_list("table-rows", rows.length, 28, i => String(i),
+              range => rows.slice(range.start, range.end).map((fields, i) => row(fields, range.start + i))).size_full())
+            .child(Scrollbar.vertical("table-rows").absolute().inset_0()))));
+  }
+
   render(cx) {
     this.syncSpaceVisibility(cx);
     const bus = getBus();
@@ -2383,6 +2840,7 @@ export default class FileViewer extends View {
     const fileName = parts.length ? parts[parts.length - 1] : "Viewer";
     const dirHint = parts.length > 1 ? parts.slice(0, -1).join("/") : "";
     const isMarkdown = MD_RE.test(filePath);
+    const dataPreview = this.hasDataPreview && this.viewMode === "preview";
     const s = settings();
     const fontFamily = s?.font_family || s?.font;
     const fontSize = s?.font_size || 14;
@@ -2445,10 +2903,11 @@ export default class FileViewer extends View {
               )
           ))
           .when(!dirHint, (el) => el.child(div().flex_1()))
-          .when(Boolean(filePath) && isMarkdown, (el) =>
+          .when(Boolean(filePath) && (isMarkdown || this.hasDataPreview), (el) =>
             el.child(
               h_flex().gap(2).p(2).rounded(7).bg(t.raised).flex_none()
                 .child(modeIcon("viewer-mode-preview", "mode-preview", this.viewMode === "preview", "Preview (Read)", (_e, cx) => {
+                  if (!isMarkdown) return this.showDataPreview(cx);
                   this.ensureParsedDoc();
                   this.commitActiveBlock(cx);
                   this.sourceEditor?.blur();
@@ -2456,12 +2915,13 @@ export default class FileViewer extends View {
                   this.focusHandle?.focus();
                   cx.notify();
                 }))
-                .when(this.canEdit, (seg) =>
+                .when(isMarkdown && this.canEdit, (seg) =>
                   seg.child(modeIcon("viewer-edit-visual", "mode-visual", this.viewMode === "edit" && this.editStyle === "visual", "Visual Edit (Live Preview)", (_e, cx) => {
                     this.enterEditMode("visual", cx);
                   }))
                 )
-                .child(modeIcon("viewer-edit-source", "mode-source", this.viewMode === "edit" && (this.editStyle === "source" || !this.canEdit), this.canEdit ? "Source Edit (Raw Markdown)" : "View Markdown Source", (_e, cx) => {
+                .child(modeIcon("viewer-edit-source", "mode-source", this.viewMode === "edit" && (!isMarkdown || this.editStyle === "source" || !this.canEdit), !isMarkdown ? "Source" : this.canEdit ? "Source Edit (Raw Markdown)" : "View Markdown Source", (_e, cx) => {
+                  if (!isMarkdown) return this.showDataSource(cx);
                   this.enterEditMode("source", cx);
                 }))
             )
@@ -2477,14 +2937,16 @@ export default class FileViewer extends View {
                 .child(svg("mods/file-viewer/outline.svg").size(14).flex_none())
             )
           )
-          .when(Boolean(filePath) && !isMarkdown && Boolean(this.sourceEditor), (el) =>
+          .when(Boolean(filePath) && !isMarkdown && (this.hasDataPreview || Boolean(this.sourceEditor)), (el) =>
             el.child(
               div().id("viewer-wrap").size(24).flex_none().rounded(5).flex().items_center().justify_center().cursor_pointer()
                 .accessibility_label("Toggle word wrap")
+                .when(dataPreview, (b) => b.opacity(0.4))
                 .tooltip(this.softWrap ? "Word wrap: On" : "Word wrap: Off")
                 .when(this.softWrap, (b) => b.bg(t.selected).text_color(t.foreground))
                 .when(!this.softWrap, (b) => b.text_color(t.muted).hover((st) => st.bg(t.hover).text_color(t.foreground)))
                 .on_click((_e, cx) => {
+                  if (dataPreview) return;
                   this.softWrap = !this.softWrap;
                   this.sourceEditor?.set_soft_wrap(this.softWrap);
                   cx.notify();
@@ -2517,6 +2979,7 @@ export default class FileViewer extends View {
           )
       )
       .child(div().h(1).w_full().flex_none().bg(t.border))
+      .when(Boolean(this.page), (el) => el.child(this.renderPageStrip(t)))
       .when(extBanner, (el) =>
         el.child(
           h_flex().h(34).flex_none().px(12).gap(6).items_center().bg(t.raised).text_size(12)
@@ -2708,7 +3171,10 @@ export default class FileViewer extends View {
             .when(this.outlineOpen, (row) => row.child(resizeHandle).child(this.renderOutlinePane(t, cx)))
         );
       })
-      .when(Boolean(filePath) && !this.loading && !this.fileError && !isMarkdown && Boolean(this.sourceEditor), (el) =>
+      .when(Boolean(filePath) && !this.loading && !this.fileError && dataPreview && Boolean(this.data), (el) =>
+        el.child(this.renderDataPreview({ t, fontFamily, fontSize, cx, visual: false }))
+      )
+      .when(Boolean(filePath) && !this.loading && !this.fileError && !isMarkdown && !dataPreview && Boolean(this.sourceEditor), (el) =>
         el.child(
           v_flex().id("viewer-source-wrap").flex_1().min_h(0)
             .child(
