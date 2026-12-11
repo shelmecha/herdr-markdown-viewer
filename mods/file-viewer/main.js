@@ -39,7 +39,7 @@ import {
 import * as fs from "fs/promises";
 import { extractMermaidSource, extractLinkDefinitions, withLinkDefs, fnv1aHex, toggleBoundedSet, deriveMermaidPalette, mermaidCacheKey, scaleSvgForDisplay, compileMermaidSvg } from "./mermaid.js";
 
-import { dataKind, splitJsonlLines, parseRecord, summarizeRecord, prettyJson, parseDelimited, parseDelimitedPage, notebookToMarkdown, filterRecords } from "./data.js";
+import { dataKind, stripBom, splitJsonlLines, parseRecord, summarizeRecord, prettyJson, parseDelimitedPage, notebookToMarkdown, filterRecords } from "./data.js";
 
 const PAGE_LINES = 1000;
 const numberLabel = (n) => String(n).replace(/\B(?=(\d{3})+(?!\d))/g, ",");
@@ -238,6 +238,7 @@ export default class FileViewer extends View {
     this.page = null;
     this.pageHistory = [];
     this.tableHead = null;
+    this.tableCarry = new Map();
     this.data = null;
     this.hasDataPreview = false;
     this.listRatio = 0.4;
@@ -1204,6 +1205,7 @@ export default class FileViewer extends View {
       workingText: this.workingText, parsedDoc: this.parsedDoc, dirty: this.dirty, canEdit: this.canEdit,
       viewMode: this.viewMode, editStyle: this.editStyle, fileError: this.fileError, note: this.note,
       page: this.page, pageHistory: this.pageHistory, hasDataPreview: this.hasDataPreview,
+      tableHead: this.tableHead, tableCarry: this.tableCarry,
       externalChange: this.externalChange, loadedSeqStamp: this.loadedSeqStamp,
     };
   }
@@ -1217,6 +1219,7 @@ export default class FileViewer extends View {
       workingText: saved.workingText, parsedDoc: saved.parsedDoc, dirty: saved.dirty, canEdit: saved.canEdit,
       viewMode: saved.viewMode, editStyle: saved.editStyle, fileError: saved.fileError, note: saved.note,
       page: saved.page, pageHistory: saved.pageHistory, hasDataPreview: saved.hasDataPreview,
+      tableHead: saved.tableHead ?? null, tableCarry: saved.tableCarry ?? new Map(),
       externalChange: saved.externalChange ?? null, loadedSeqStamp: saved.loadedSeqStamp,
     });
     this.parsedDocDirty = false;
@@ -1290,6 +1293,7 @@ export default class FileViewer extends View {
     this.page = null;
     this.pageHistory = [];
     this.tableHead = null;
+    this.tableCarry = new Map();
     this.hasDataPreview = false;
     this.loadedSpaceId = activeSpace()?.id ?? null;
     this.releaseEditors();
@@ -2549,7 +2553,7 @@ export default class FileViewer extends View {
       const pretty = prettyJson(text);
       if (edited) this.setDetail(pretty ?? "Invalid JSON · open Source to fix it", true);
       else {
-        this.hasDataPreview = pretty !== null && pretty !== toLF(text).trimEnd();
+        this.hasDataPreview = pretty !== null && pretty !== toLF(stripBom(text)).trimEnd();
         if (this.hasDataPreview) this.setDetail(pretty, true);
       }
     } else if (kind === "notebook") {
@@ -2562,16 +2566,22 @@ export default class FileViewer extends View {
     } else if (kind === "table") {
       const delimiter = /\.tsv$/i.test(this.loadedEntry.path) ? "\t" : null;
       // Later pages of a large file reuse the first page's header and delimiter.
-      const first = this.page?.first ?? 1;
-      if (first > 1 && this.tableHead) {
-        const part = parseDelimitedPage(text, { cursor: { ...this.tableHead, pending: "", offset: 0 } });
-        data.table = { header: part.header, rows: part.rows, delimiter: part.delimiter, truncated: part.truncated };
-        data.rowOffset = first - 2;
-      } else {
-        data.table = parseDelimited(text, { delimiter });
-        data.rowOffset = 0;
-        this.tableHead = { header: data.table.header, delimiter: data.table.delimiter };
-      }
+      const page = this.page;
+      const first = page?.first ?? 1;
+      const head = first > 1 ? this.tableHead : null;
+      // A quoted field can hold a line break, so a row can start on one page and end on the next.
+      // The unfinished row is held back here and put before the next page's text.
+      const more = Boolean(page) && !page.whole && page.last < page.total;
+      const carry = head ? this.tableCarry.get(first) ?? "" : "";
+      const parse = (hold) => parseDelimitedPage(text, head
+        ? { cursor: { ...head, pending: carry, offset: 0 }, more: hold } : { delimiter, more: hold });
+      let part = parse(more);
+      // An unclosed quote would hold back the rest of the file; show such a page as it is.
+      if (part.next.pending.length > 262144) part = parse(false);
+      if (more) this.tableCarry.set(page.last + 1, part.next.pending);
+      data.table = { header: part.header, rows: part.rows, delimiter: part.delimiter, truncated: part.truncated };
+      data.rowOffset = first > 1 ? first - 2 - (carry.split("\n").length - 1) : 0;
+      if (first === 1) this.tableHead = { header: part.header, delimiter: part.delimiter };
       const { header, rows } = data.table;
       const sample = rows.slice(0, 200);
       const columns = rows.reduce((n, row) => Math.max(n, row.length), header.length);

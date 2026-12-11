@@ -2,7 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import {
   dataKind, splitJsonlLines, parseRecord, summarizeRecord, prettyJson,
-  parseDelimited, notebookToMarkdown, filterRecords,
+  parseDelimited, parseDelimitedPage, notebookToMarkdown, filterRecords, stripBom,
 } from "../mods/file-viewer/data.js";
 
 test("data kinds follow the final extension, case independently", () => {
@@ -100,4 +100,31 @@ test("notebooks preserve markdown, fence embedded backticks and bound rich outpu
   assert.ok(notebookToMarkdown(JSON.stringify(code)).includes("julia\nsample"));
   assert.equal(notebookToMarkdown('{"cells":[]}'), "");
   for (const bad of ["false", "{}", "bad"]) assert.equal(notebookToMarkdown(bad), null);
+});
+
+test("a byte order mark does not break JSON Lines, JSON, notebooks, or the table header", () => {
+  const bom = "\uFEFF";
+  assert.equal(stripBom(bom + "a"), "a");
+  assert.equal(stripBom("a"), "a");
+  const lines = splitJsonlLines(bom + '{"a":1}\n{"b":2}\n');
+  assert.equal(lines[0].raw, '{"a":1}');
+  assert.equal(parseRecord(lines[0].raw).ok, true);
+  assert.equal(prettyJson(bom + '{"a":1}'), '{\n  "a": 1\n}');
+  assert.equal(notebookToMarkdown(bom + '{"cells":[{"cell_type":"markdown","source":["# T"]}]}'), "# T");
+  assert.deepEqual(parseDelimited(bom + "id,name\n1,A\n").header, ["id", "name"]);
+});
+
+test("a quoted row that crosses a page boundary is held back and joined on the next page", () => {
+  const first = 'id,note\n1,plain\n2,"start\n';
+  const second = 'end",z\n3,last\n';
+  const one = parseDelimitedPage(first, { more: true });
+  assert.deepEqual(one.header, ["id", "note"]);
+  assert.deepEqual(one.rows, [["1", "plain"]]);
+  assert.equal(one.next.pending, '2,"start\n');
+  const two = parseDelimitedPage(second, { cursor: { header: one.header, delimiter: one.delimiter, pending: one.next.pending, offset: 0 } });
+  assert.deepEqual(two.header, ["id", "note"]);
+  assert.deepEqual(two.rows, [["2", "start\nend", "z"], ["3", "last"]]);
+  // Without the carry the last page still shows every line, and a complete page holds nothing back.
+  assert.equal(parseDelimitedPage("id,note\n1,a\n", { more: true }).next.pending, "");
+  assert.equal(parseDelimitedPage(first, { more: false }).rows.length, 2);
 });

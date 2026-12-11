@@ -8,16 +8,21 @@ export function dataKind(path) {
   return ext ? extensions.get(ext[1].toLowerCase()) ?? null : null;
 }
 
+// Some Windows tools write a byte order mark first; JSON.parse rejects it.
+export function stripBom(text) {
+  return text.charCodeAt(0) === 0xfeff ? text.slice(1) : text;
+}
+
 export function splitJsonlLines(text, firstLine = 1) {
   const lines = [];
-  text.split(/\r\n|\n|\r/).forEach((raw, i) => {
+  stripBom(text).split(/\r\n|\n|\r/).forEach((raw, i) => {
     if (raw.trim()) lines.push({ line: firstLine + i, raw });
   });
   return lines;
 }
 
 export function parseRecord(raw) {
-  try { return { ok: true, value: JSON.parse(raw) }; }
+  try { return { ok: true, value: JSON.parse(stripBom(raw)) }; }
   catch (error) { return { ok: false, error: String(error.message) }; }
 }
 
@@ -105,7 +110,7 @@ export function parseDelimited(text, { delimiter = null } = {}) {
 
 // Carry only the unfinished logical row and the header across physical line pages.
 export function parseDelimitedPage(text, { delimiter, cursor, more = false } = {}) {
-  text = (cursor?.pending ?? "") + text;
+  text = cursor ? (cursor.pending ?? "") + text : stripBom(text);
   delimiter = cursor?.delimiter ?? delimiter ?? detectDelimiter(text);
   let header = cursor?.header ?? null, count = 0;
   const rows = [];
@@ -119,18 +124,34 @@ export function parseDelimitedPage(text, { delimiter, cursor, more = false } = {
     }
     field = ""; row = [];
   };
-  for (let i = 0; i < text.length; i++) {
-    const c = text[i];
-    if (c === '"' && (quoted || !field)) {
-      if (quoted && text[i + 1] === '"') { field += '"'; i++; }
-      else quoted = !quoted;
-    } else if (!quoted && c === delimiter) {
-      row.push(field); field = "";
-    } else if (!quoted && (c === "\n" || c === "\r")) {
+  // Jump from one delimiter, line break, or quote to the next: a character-by-character loop is too
+  // slow for a page of wide rows.
+  const special = new RegExp("[" + delimiter.replace(/[\\\]^-]/g, "\\$&") + "\n\r]", "g");
+  const length = text.length;
+  let i = 0;
+  while (i < length) {
+    if (quoted) {
+      const quote = text.indexOf('"', i);
+      if (quote < 0) { field += text.slice(i); break; }
+      field += text.slice(i, quote);
+      if (text[quote + 1] === '"') { field += '"'; i = quote + 2; }
+      else { quoted = false; i = quote + 1; }
+      continue;
+    }
+    // A quote opens a quoted field only at the field's start; later it is plain text.
+    if (text[i] === '"' && !field) { quoted = true; i++; continue; }
+    special.lastIndex = i;
+    const match = special.exec(text);
+    if (!match) { field += text.slice(i); break; }
+    const end = match.index;
+    field += text.slice(i, end);
+    i = end + 1;
+    if (text[end] === delimiter) { row.push(field); field = ""; }
+    else {
       finish();
-      if (c === "\r" && text[i + 1] === "\n") i++;
-      start = i + 1;
-    } else field += c;
+      if (text[end] === "\r" && text[i] === "\n") i++;
+      start = i;
+    }
   }
   let pending = "";
   if (more && quoted) pending = text.slice(start) + (text.endsWith("\n") ? "" : "\n");
