@@ -4,10 +4,14 @@
 
 ### Added
 - **JSON Lines record view (`mods/file-viewer`, `data.js`):** `.jsonl` and `.ndjson` files open in Preview as a virtualized record list (line number, `type` / `role` / `level` chip, time, one-line summary) above the formatted JSON of the selected record. A filter box narrows the list as you type, invalid lines show in red with a count in the header, `Copy record` copies the raw line, and `↑` / `↓` / `PageUp` / `PageDown` / `Home` / `End` move the selection. The selected line stays selected when the file grows on disk.
-- **Tables, notebooks, and JSON (`mods/file-viewer`):** `.csv` and `.tsv` open as a table with a pinned header, row numbers, right-aligned numeric columns, quoted-field support, and comma / semicolon / tab / pipe detection (first 5,000 rows of a page). `.ipynb` notebooks render their Markdown, code, and text outputs through the Markdown preview. Minified `.json` gets a formatted Preview; JSON that is already formatted opens in Source as before. `.mdc` rule files are treated as Markdown.
+- **Tables, notebooks, and JSON (`mods/file-viewer`):** `.csv` and `.tsv` open as a table with a pinned header, row and column grid lines, row numbers, right-aligned numeric columns, quoted-field support (a quoted row can cross a page boundary), and comma / semicolon / tab / pipe detection (first 5,000 rows of a page). `.ipynb` notebooks render their Markdown, code, and text outputs through the Markdown preview. Minified `.json` gets a formatted Preview; JSON that is already formatted opens in Source as before. `.mdc` rule files are treated as Markdown.
 - **Paged reading above 1 MiB (`mods/file-viewer`):** A text file larger than `readTextFile()`'s 1 MiB limit now opens read-only in pages of 1,000 lines (`hc file read`) with a `Lines 1–1,000 of N` strip and previous / next / reload buttons, instead of `Cannot preview this file`. Paged content is never cached or saved. A file with a single line over 8 MB shows `File is too large to preview`.
 - **Terminal `Ctrl+Click` for data files (`link.js`, `markdown.js`, `mod.json`):** `.mdc`, `.jsonl`, `.ndjson`, `.ipynb`, `.csv`, and `.tsv` paths and OSC 8 links now open in the viewer. `.json`, `.yaml`, and code files stay on the default editor.
+- **Byte order mark (`data.js`):** A leading byte order mark no longer makes line 1 of a `.jsonl` file invalid or blocks the `.json`, `.csv`, and `.ipynb` previews.
 - **Source mode for every data file:** The mode capsule switches a data preview to the raw text editor; files under 1 MiB stay editable there.
+
+### Fixed
+- **Themes whose colors carry alpha (`mermaid.js`, `main.js`):** The built-in themes define `border`, `hover`, `input`, and `selected` as `#rrggbbaa`. The Visual-mode block hover added two more hex digits to `hover`, which is not a valid color and stopped the view from rendering. A `fade()` helper now scales the alpha of any `#rgb`, `#rrggbb`, or `#rrggbbaa` color; the table grid uses `border` as it is.
 
 ## 0.3.1 — 2026-12-10
 

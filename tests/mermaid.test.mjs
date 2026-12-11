@@ -144,3 +144,14 @@ test("CRLF/CR normalization, usvg marker compatibility, display scaling, and sub
   assert.equal(subToSub.ok, true);
   assert.ok(subToSub.width > 0 && subToSub.width < 1200);
 });
+
+test("fade keeps a theme color valid when the color already has alpha", async () => {
+  const { fade } = await import("../mods/file-viewer/mermaid.js");
+  assert.equal(fade("#222222", 0.4), "#22222266");
+  assert.equal(fade("#0000000c", 0.5), "#00000006");
+  assert.equal(fade("#ffffff18", 1), "#ffffff18");
+  assert.equal(fade("#abc", 1), "#aabbccff");
+  assert.equal(fade("#abc8", 0.5), "#aabbcc44");
+  assert.equal(fade("not-a-color", 0.4), "not-a-color");
+  for (const out of [fade("#00000017", 0.6), fade("#123456", 0.33)]) assert.match(out, /^#[0-9a-f]{8}$/);
+});

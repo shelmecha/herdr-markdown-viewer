@@ -104,6 +104,16 @@ export function fnv1aHex(str) {
   return h1.toString(16).padStart(8, "0") + h2.toString(16).padStart(8, "0");
 }
 
+// Theme colors can already carry alpha (#rrggbbaa); adding two more hex digits to one makes an invalid color.
+export function fade(color, amount) {
+  let hex = typeof color === "string" ? color.trim().replace(/^#/, "") : "";
+  if (/^[0-9a-f]{3,4}$/i.test(hex)) hex = hex.split("").map((x) => x + x).join("");
+  if (!/^([0-9a-f]{6}|[0-9a-f]{8})$/i.test(hex)) return color;
+  const base = hex.length === 8 ? parseInt(hex.slice(6), 16) / 255 : 1;
+  const alpha = Math.round(Math.max(0, Math.min(1, base * amount)) * 255);
+  return "#" + hex.slice(0, 6) + alpha.toString(16).padStart(2, "0");
+}
+
 export function deriveMermaidPalette(themeObj, isDark = true) {
   const th = themeObj ?? {};
   const bg = normHex(th.raised ?? th.surface ?? th.background, isDark ? "#181a22" : "#f4f6fa");

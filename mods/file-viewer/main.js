@@ -37,7 +37,7 @@ import {
   collectParentIds,
 } from "./markdown.js";
 import * as fs from "fs/promises";
-import { extractMermaidSource, extractLinkDefinitions, withLinkDefs, fnv1aHex, toggleBoundedSet, deriveMermaidPalette, mermaidCacheKey, scaleSvgForDisplay, compileMermaidSvg } from "./mermaid.js";
+import { extractMermaidSource, extractLinkDefinitions, withLinkDefs, fnv1aHex, toggleBoundedSet, deriveMermaidPalette, fade, mermaidCacheKey, scaleSvgForDisplay, compileMermaidSvg } from "./mermaid.js";
 
 import { dataKind, stripBom, splitJsonlLines, parseRecord, summarizeRecord, prettyJson, parseDelimitedPage, notebookToMarkdown, filterRecords } from "./data.js";
 
@@ -2408,7 +2408,7 @@ export default class FileViewer extends View {
       const editable = state.visual && this.canEdit;
       return div().id("md-row-" + idx).w_full().min_w(0)
         .when(editable, (el) => el.px(8).py(4).rounded(6).cursor_pointer()
-          .hover((st) => st.bg(state.t.hover + "66"))
+          .hover((st) => st.bg(fade(state.t.hover, 0.4)))
           .on_click((_e, cx) => { cx.stop_propagation(); this.activateBlock(idx, cx); }))
         .child(this.renderRichBlock(block, view.raw, String(idx), { ...state, topIndex: idx }, 0, 0, view));
     });
@@ -2788,10 +2788,12 @@ export default class FileViewer extends View {
     const offset = data.rowOffset ?? 0;
     const gutter = Math.max(28, String(offset + rows.length).length * 8 + 16);
     const width = data.columns.reduce((w, col) => w + col.width, gutter);
-    const row = (fields, index) => h_flex().w(width).h(28).flex_none().font_family("monospace").text_size(12)
-      .when(index < 0, el => el.bg(t.raised).border_b_1().border_color(t.border))
-      .child(div().w(gutter).pr(6).flex_none().text_right().text_color(t.dim).child(index < 0 ? "" : String(offset + index + 1)))
-      .children(data.columns.map((col, i) => div().w(col.width).px(8).flex_none().truncate()
+    // Grid lines sit inside each box, so row height, column widths and the gutter do not change.
+    // Cells stretch to the row height so the column lines join from row to row.
+    const row = (fields, index) => h_flex().w(width).h(28).flex_none().items_stretch().font_family("monospace").text_size(12)
+      .line_height("27px").border_b_1().border_color(t.border).when(index < 0, el => el.bg(t.raised))
+      .child(div().w(gutter).pr(6).flex_none().border_r_1().border_color(t.border).text_right().text_color(t.dim).child(index < 0 ? "" : String(offset + index + 1)))
+      .children(data.columns.map((col, i) => div().w(col.width).px(8).flex_none().border_r_1().border_color(t.border).truncate()
         .when(col.numeric, cell => cell.text_right()).tooltip(fields[i] ?? "").child((fields[i] ?? "").replace(/\r?\n/g, " "))));
     return v_flex().flex_1().min_h(0)
       .child(div().h(28).px(12).flex_none().flex().items_center().font_family("monospace").text_size(11.5).text_color(t.dim)
@@ -3123,7 +3125,7 @@ export default class FileViewer extends View {
                 .when(this.canEdit, (area) =>
                   area.child(
                     h_flex().id("viewer-visual-append").w_full().h(34).px(8).mt(4).gap(6).rounded(6).items_center().text_size(12).text_color(t.dim).cursor_pointer()
-                      .hover((st) => st.bg(t.hover + "55").text_color(t.muted))
+                      .hover((st) => st.bg(fade(t.hover, 0.33)).text_color(t.muted))
                       .accessibility_label("Add new block")
                       .on_click((_e, cx) => { cx.stop_propagation(); this.appendAndEditBlock("", cx); })
                       .child(svg("mods/file-viewer/plus.svg").size(13).flex_none())
