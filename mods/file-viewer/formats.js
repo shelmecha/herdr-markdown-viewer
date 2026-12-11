@@ -89,7 +89,8 @@ function dosTime(date, time) {
 }
 
 // Reads the central directory. Entry data is read later with `zipBytes`.
-export function readZip(u8) {
+// `cap` limits how many entries are read (a listing of a huge archive shows the first ones).
+export function readZip(u8, cap = Infinity) {
   let eocd = -1;
   for (let i = u8.length - 22, stop = Math.max(0, u8.length - 65557); i >= stop; i--) {
     if (u8[i] === 0x50 && u8[i + 1] === 0x4b && u8[i + 2] === 5 && u8[i + 3] === 6) { eocd = i; break; }
@@ -106,7 +107,7 @@ export function readZip(u8) {
   if (dirStart + dirSize > u8.length) throw fail("Not a zip file, or the file is damaged");
   const entries = [];
   let p = dirStart;
-  for (let i = 0; i < count && p + 46 <= u8.length; i++) {
+  for (let i = 0; i < count && i < cap && p + 46 <= u8.length; i++) {
     if (u32(u8, p) !== 0x02014b50) break;
     const flags = u16(u8, p + 8), nameLen = u16(u8, p + 28), extraLen = u16(u8, p + 30), commentLen = u16(u8, p + 32);
     let packed = u32(u8, p + 20), size = u32(u8, p + 24), offset = u32(u8, p + 42);

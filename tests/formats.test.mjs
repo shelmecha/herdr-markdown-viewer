@@ -85,6 +85,9 @@ test("a zip with a trailing comment or leading bytes still opens; a damaged one 
   const commented = new Uint8Array(zip.length);
   commented.set(zip);
   assert.deepEqual(readZip(commented).entries.map(e => e.name), ["a.txt", "b/c.txt"]);
+  const capped = readZip(commented, 1);
+  assert.deepEqual([capped.entries.length, capped.total], [1, 2]);
+  assert.match(archiveTable(capped).summary, /first 1 shown$/);
   assert.throws(() => readZip(bytes("this is not a zip file at all")), { viewerMessage: "Not a zip file, or the file is damaged" });
   assert.throws(() => readZip(zip.subarray(0, zip.length - 30)), { viewerMessage: "Not a zip file, or the file is damaged" });
   const locked = makeZip([["secret.txt", "x"]], { flags: 0x801 });

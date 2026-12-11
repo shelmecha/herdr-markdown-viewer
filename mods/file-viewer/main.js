@@ -75,6 +75,9 @@ const inflateRaw = (u8) => new Uint8Array(zlib.inflateRawSync(toAB(u8)));
 const deflate = (u8) => new Uint8Array(zlib.deflateSync(toAB(u8)));
 const sha1 = (text) => crypto.createHash("sha1").update(text).digest("hex");
 const viewerFail = (message) => Object.assign(new Error(message), { viewerMessage: message });
+// The Parquet reader throws plain errors whose text is written for people.
+const viewerMessage = (error, fallback) => error?.viewerMessage
+  || (/^(?:Parquet (?:data|footer) is damaged|Encrypted Parquet|Not a Parquet file|Unsupported (?:compression|Parquet encoding))/.test(error?.message ?? "") ? error.message : fallback);
 // `.gz` of a text file reads as that text file; every other binary kind has its own preview.
 const blobKind = (path) => { const kind = binaryKind(path); return kind === "gzip" ? null : kind; };
 const textPath = (path) => gzInnerPath(path) ?? path;
@@ -1585,7 +1588,7 @@ export default class FileViewer extends View {
         if (!live()) return;
         if (!stat) throw viewerFail("This file is no longer available");
         this.blobStamp = stat.stamp;
-        if (kind === "pdf") return await this.openPdf(path, stat, keepPage ?? 1, reqSeq, cx);
+        if (kind === "pdf") return await this.openPdf(path, stat, keepPage ?? 1, reqSeq, cx, win);
         const limit = BLOB_LIMIT[kind];
         if (stat.size > limit) throw viewerFail("File is too large to preview (" + sizeLabel(stat.size) + " · limit " + sizeLabel(limit) + ")");
         const bytes = await readBytes(path, win);
@@ -1599,7 +1602,10 @@ export default class FileViewer extends View {
         }
         this.docSeq++;
         const data = this.data = { kind, seq: this.docSeq, size: stat.size };
-        if (kind === "image") await this.buildImage(data, bytes, path, stat);
+        if (kind === "image") {
+          await this.buildImage(data, bytes, path, stat);
+          if (!live()) return;
+        }
         else if (kind === "document" || kind === "slides") {
           data.kind = "notebook";
           data.label = (kind === "document" ? "Word document" : "PowerPoint deck") + " · " + sizeLabel(stat.size) + " · text only";
@@ -1624,7 +1630,7 @@ export default class FileViewer extends View {
         } else if (kind === "archive") {
           data.kind = "table";
           const zip = /\.(?:zip|jar|whl)$/i.test(entry.path);
-          const listing = zip ? readZip(bytes) : readTar(/\.(?:tgz|gz)$/i.test(entry.path) ? gunzip(bytes, 256 * MB) : bytes);
+          const listing = zip ? readZip(bytes, 20000) : readTar(/\.(?:tgz|gz)$/i.test(entry.path) ? gunzip(bytes, 256 * MB) : bytes);
           const table = archiveTable(listing);
           this.setTable(data, table.header, table.rows, table.summary);
           if (!table.rows.length) data.empty = "This archive is empty";
@@ -1637,7 +1643,7 @@ export default class FileViewer extends View {
           this.hasDataPreview = false;
           this.fileError = office && /^Not a zip file/.test(error?.viewerMessage ?? "")
             ? "Not " + office + ", or the file is damaged"
-            : error?.viewerMessage || "Cannot preview this file";
+            : viewerMessage(error, "Cannot preview this file");
         }
       } finally {
         if (live()) {
@@ -1705,12 +1711,12 @@ export default class FileViewer extends View {
     } catch (error) {
       this.data = null;
       this.hasDataPreview = false;
-      this.fileError = error?.viewerMessage || "Cannot read this part of the file";
+      this.fileError = viewerMessage(error, "Cannot read this part of the file");
     }
     cx.notify();
   }
 
-  async openPdf(path, stat, page, reqSeq, cx) {
+  async openPdf(path, stat, page, reqSeq, cx, win) {
     let r;
     try {
       r = await exec("pdfinfo", [path]);
@@ -1728,7 +1734,7 @@ export default class FileViewer extends View {
     if (!info.pages) throw viewerFail("This PDF has no pages");
     this.docSeq++;
     this.data = { kind: "pdf", seq: this.docSeq, path, key: sha1(path + "|" + stat.stamp), info, size: stat.size,
-      page: Math.max(1, Math.min(info.pages, page)), win: window()?.platform === "windows" };
+      page: Math.max(1, Math.min(info.pages, page)), win };
     this.hasDataPreview = true;
     this.showPdfPage(this.data.page, cx);
   }
