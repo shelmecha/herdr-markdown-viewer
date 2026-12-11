@@ -167,14 +167,16 @@ export function parseDelimitedPage(text, { delimiter, cursor, more = false } = {
 export function parseTablePage(text, { first = 1, more = false, head = null, held = null, delimiter } = {}) {
   const before = head ? held?.rows ?? first - 2 : 0;
   const parse = (hold) => parseDelimitedPage(text, head
-    ? { cursor: { ...head, pending: held?.pending ?? "", offset: before }, more: hold } : { delimiter, more: hold });
+    ? { cursor: { ...head, header: held ? held.header : head.header, pending: held?.pending ?? "", offset: before }, more: hold }
+    : { delimiter, more: hold });
   let part = parse(more);
   // An unclosed quote would hold back the rest of the file; show such a page as it is.
   if (part.next.pending.length > 262144) part = parse(false);
-  // `head.header` stays null while a quoted header row is still open at the end of the page.
+  // `head.header` stays null while a quoted header row is still open at the end of the page. `next`
+  // keeps the header state at the page's end, so a page shown again parses the same way as the first time.
   return { header: part.header, rows: part.rows, delimiter: part.delimiter, truncated: part.truncated, before,
     head: { header: part.next.header, delimiter: part.delimiter },
-    next: more ? { pending: part.next.pending, rows: part.next.offset } : null };
+    next: more ? { pending: part.next.pending, rows: part.next.offset, header: part.next.header } : null };
 }
 
 function joined(value) {

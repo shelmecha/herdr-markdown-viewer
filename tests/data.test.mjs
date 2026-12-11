@@ -137,7 +137,7 @@ test("parseTablePage joins a row cut by a page boundary and keeps row numbers co
   const one = parseTablePage(pageText(1, 3), { first: 1, more: true });
   assert.deepEqual(one.rows, [["1", "Ana"]]);
   assert.equal(one.before, 0);
-  assert.deepEqual(one.next, { pending: '2,"two\n', rows: 1 });
+  assert.deepEqual(one.next, { pending: '2,"two\n', rows: 1, header: ["id", "name"] });
   const head = { header: one.header, delimiter: one.delimiter };
   const two = parseTablePage(pageText(4, 6), { first: 4, more: true, head, held: one.next });
   assert.deepEqual(two.header, ["id", "name"]);
@@ -165,4 +165,9 @@ test("parseTablePage keeps a quoted header that crosses a page boundary as the h
   assert.deepEqual(three.header, ["id\nx", "name"]);
   assert.deepEqual(three.rows, [["1", "Ana"]]);
   assert.equal(three.before, 0);
+  // Back to page 2 after the header is known: the held state still says the header was open there.
+  const again = parseTablePage('x",name\n', { first: 2, more: true, head: two.head, held: one.next });
+  assert.deepEqual(again.header, ["id\nx", "name"]);
+  assert.deepEqual(again.rows, []);
+  assert.deepEqual(again.next, two.next);
 });
