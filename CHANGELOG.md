@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.6.0 — 2026-12-22
+
+### Added
+- **Back button (`mods/file-viewer`):** After you follow a link from one file to another in the viewer, an arrow left of the file name returns to the previous file. For a link in the body of a Markdown file, it also scrolls back to that part of the file. Links in footnotes and in very large files return to the file without the position. The mouse back button does the same over the viewer, and `file-viewer.back` works from a key binding. Each Space keeps its own trail (up to 50 files) across restarts. Opening a different file from Files or a terminal starts a new trail. Unsaved edits still ask before the file changes.
+
 ## 0.5.0 — 2026-12-11
 
 ### Added

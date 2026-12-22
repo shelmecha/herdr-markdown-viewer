@@ -269,6 +269,9 @@ function writeSharedSpaceIntent(spaceId, seq) {
   } catch {}
 }
 
+// Longest Back trail kept per Space.
+const BACK_LIMIT = 50;
+
 function mintSpaceNavSeq(bus, spaceId) {
   const prev = Math.max(
     Number(bus.bySpace[spaceId]?.seq) || 0,
@@ -847,6 +850,11 @@ export default class FileViewer extends View {
           const step = cmd === "next-page" ? 1 : -1, data = this.data;
           if (data?.kind === "pdf") this.showPdfPage(data.page + step, cx);
           else if (data?.pager && (step > 0 ? data.pager.next : data.pager.prev)) this.turnTable(data, { step }, cx);
+          continue;
+        }
+        if (cmd === "back") {
+          this.syncToActiveSpace(cx);
+          this.goBack(cx);
           continue;
         }
         if (blobKind(this.loadedEntry?.path) && ["toggle-mode", "preview", "edit-source", "edit-visual", "activate-first"].includes(cmd)) continue;
@@ -1520,6 +1528,7 @@ export default class FileViewer extends View {
       this.applyLoadedText(cached, true);
       this.loading = false;
       if (entry.anchor) this.openAnchor(entry.anchor, cx);
+      this.restoreBackPosition(entry);
       if (!isMd) {
         cx.spawn(async (cx) => {
           if (!this.alive || this.loadSeq !== reqSeq) return;
@@ -1561,6 +1570,7 @@ export default class FileViewer extends View {
         if (useCache && !this.page) cachePut(bus, ck, text, epochAtStart);
         this.applyLoadedText(text, true, cx);
         if (entry.anchor) this.openAnchor(entry.anchor, cx);
+        this.restoreBackPosition(entry);
         if (!isMd && this.viewMode === "edit") this.ensureSourceEditor();
       } catch (error) {
         if (this.alive && this.loadSeq === reqSeq) this.fileError = error?.viewerMessage || "Cannot preview this file (binary, too large, or unreadable)";
@@ -1959,7 +1969,7 @@ export default class FileViewer extends View {
     try { setShared("fileViewer.revealRequest", request); } finally { bus.wakeFiles?.(); }
   }
 
-  openLink(url, cx) {
+  openLink(url, cx, blockId) {
     if (!url) return;
     const generation = ++this.wikiLinkGeneration;
     if (/^https?:\/\//i.test(url)) {
@@ -1988,7 +1998,7 @@ export default class FileViewer extends View {
           } catch {}
           if (!current()) return;
           if (typeof result === "string") {
-            this.navigateToLink(target, target.anchor, entry, space, cx);
+            this.navigateToLink(target, target.anchor, entry, space, cx, blockId);
             return;
           }
         }
@@ -2001,21 +2011,51 @@ export default class FileViewer extends View {
     if (!clean) return;
     const target = resolveLinkTarget(entry, clean, { windows });
     if (!target) return;
-    this.navigateToLink(target, anchor, entry, space, cx);
+    this.navigateToLink(target, anchor, entry, space, cx, blockId);
   }
 
-  navigateToLink(target, anchor, entry, space, cx) {
+  // `blockId` starts with the index of the Markdown block that holds the clicked link.
+  navigateToLink(target, anchor, entry, space, cx, blockId) {
+    let back = Array.isArray(entry.back) ? entry.back : [];
+    if (this.canonicalKey({ root: target.root, path: target.path, on: entry.on }) !== this.canonicalKey(entry)) {
+      const block = Number.parseInt(blockId, 10);
+      back = [...back, { root: entry.root, path: entry.path, on: entry.on ?? null, ...(block >= 0 && !this.page ? { block } : {}) }].slice(-BACK_LIMIT);
+    }
+    this.requestEntry({
+      root: target.root,
+      path: target.path,
+      on: entry.on,
+      ...(anchor ? { anchor } : {}),
+      ...(back.length ? { back } : {}),
+    }, space, cx);
+  }
+
+  // The file whose link opened the current one, or null when it was opened from Files or a terminal.
+  backTarget() {
+    const back = this.loadedEntry?.back;
+    return Array.isArray(back) && back.at(-1)?.path ? back.at(-1) : null;
+  }
+
+  goBack(cx) {
+    const target = this.backTarget(), space = activeSpace();
+    if (!target || !space || this.loadedSpaceId !== space.id) return;
+    const back = this.loadedEntry.back.slice(0, -1);
+    this.requestEntry({ ...target, ...(back.length ? { back } : {}) }, space, cx);
+  }
+
+  // Return to the block that holds the link, once: a later reload keeps the reader's own position.
+  restoreBackPosition(entry) {
+    if (!(entry.block >= 0) || !MD_RE.test(entry.path)) return;
+    if (this.loadedEntry) delete this.loadedEntry.block;
+    try { this.previewScroll?.scroll_to_item(entry.block); } catch {}
+  }
+
+  requestEntry(entry, space, cx) {
     const bus = getBus();
     const seq = mintSpaceNavSeq(bus, space.id);
     ++bus.navToken;
     bus.navTokenBySpace[space.id] = (bus.navTokenBySpace[space.id] ?? 0) + 1;
-    bus.bySpace[space.id] = {
-      root: target.root,
-      path: target.path,
-      on: entry.on,
-      seq,
-      ...(anchor ? { anchor } : {}),
-    };
+    bus.bySpace[space.id] = { ...entry, seq };
     this.persistBySpace();
     bus.wakeFiles?.();
     cx.notify();
@@ -2611,12 +2651,12 @@ export default class FileViewer extends View {
   markdownText(id, raw, state, transform = true) {
     const text = transform ? withLinkDefs(transformExtendedMarkdown(raw, { footnotes: state.footnotes }), state.linkDefs) : raw;
     return TextView.markdown(`md-${state.visual ? "visual" : "preview"}-${this.docSeq}-${id}`, text)
-      .selectable(!state.visual).on_link_click((url, cx) => this.openLink(url, cx));
+      .selectable(!state.visual).on_link_click((url, cx) => this.openLink(url, cx, id));
   }
 
   markdownPrebuiltText(id, text, state) {
     return TextView.markdown(`md-${state.visual ? "visual" : "preview"}-${this.docSeq}-${id}`, text)
-      .selectable(!state.visual).on_link_click((url, cx) => this.openLink(url, cx));
+      .selectable(!state.visual).on_link_click((url, cx) => this.openLink(url, cx, id));
   }
 
   cardButton(id, icon, label, t, action) {
@@ -3272,6 +3312,8 @@ export default class FileViewer extends View {
         if (requestedKey !== null) {
           // Same physical file reached through a different root/path split: no discard prompt.
           const le = this.loadedEntry;
+          // Opening the current file again keeps its Back trail.
+          if (le?.back && !requested.back) requested.back = le.back;
           if (!this.dirty && le && (le.root !== requested.root || le.path !== requested.path)) {
             this.loadedEntry = { ...requested };
             this.publishLoaded(cx);
@@ -3333,6 +3375,7 @@ export default class FileViewer extends View {
       .accessibility_label("Copy path of " + fileName)
       .on_click((_e, cx) => this.copyCurrentPath(fullPath, cx));
 
+    const backTo = this.backTarget();
     return v_flex().id("file-viewer").size_full().min_h(0).overflow_hidden().text_color(t.foreground).text_size(13)
       .when(Boolean(this.focusHandle), (el) => el.track_focus(this.focusHandle))
       .on_size_change(({ width, height }, cx) => {
@@ -3342,6 +3385,7 @@ export default class FileViewer extends View {
         cx.notify();
       })
       .when(!bare, (el) => el.rounded(10).bg(t.background).border_1().border_color(t.border))
+      .when(Boolean(backTo), (el) => el.on_mouse_down("back", (_e, cx) => { cx.stop_propagation(); this.goBack(cx); }))
       .on_key_down((e, cx) => {
         if (e.keystroke === "ctrl-s" || e.keystroke === "cmd-s") {
           cx.stop_propagation();
@@ -3354,6 +3398,8 @@ export default class FileViewer extends View {
       .child(
         h_flex().h(bare ? 32 : 40).flex_none().px(12).gap(6).items_center()
           .when(bare, (el) => el.text_size(12.5))
+          .when(Boolean(backTo), (el) => el.child(
+            this.dataButton("viewer-back", "fmt-arrow-left", "Back to " + backTo.path.split("/").pop(), t, true, (cx) => this.goBack(cx))))
           .child(fileLabel)
           .when(Boolean(dirHint), (el) => el.child(
             h_flex().flex_1().min_w(0).items_center()

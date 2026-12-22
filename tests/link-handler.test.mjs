@@ -828,3 +828,103 @@ test("isolated-VM file-viewer.open preserves literal # / ? filenames and resolve
   while (cmds.length) cmds.shift()("close");
   await cmdTask;
 });
+
+test("Back returns through followed links, per Space, and survives restart, Stay here and reopening the same file", async () => {
+  const STOP = Symbol("stop");
+  const spaces = [
+    { id: "a", active: true, folder: "C:/repo", machine: null, tabs: [] },
+    { id: "b", active: false, folder: "C:/other", machine: null, tabs: [] },
+  ];
+  const files = { "C:/repo/one.md": "# One\n\nText\n\n[two](docs/two.md)", "C:/repo/docs/two.md": "# Two", "C:/repo/three.md": "# Three", "C:/other/b.md": "# B" };
+  const storageMap = new Map(), sharedStore = new Map(), cmds = [];
+  const api = {
+    spaces: () => spaces, panes: () => [], focused: () => null, home: () => "C:/Users/demo",
+    layout: () => ({ id: "viewer", hidden: false }), window: () => ({ platform: "windows" }), settings: () => ({}),
+    checking: () => false, props: () => ({ bare: true }),
+    shared: (k) => sharedStore.get(k), setShared: (k, v) => { sharedStore.set(k, v); return null; },
+    readTextFile: async (p) => files[p.replaceAll("\\", "/")] ?? null,
+    writeTextFile: async () => null,
+    watchFolder: () => Object.assign(new Promise(() => {}), { cancel() {} }),
+    run: () => null, nextCommand: () => new Promise((resolve) => { cmds.push(resolve); }),
+    theme: () => { throw STOP; },
+  };
+  const harness = makeIsolatedModHarness({ api, storageMap });
+  const settle = () => new Promise((resolve) => setTimeout(resolve, 5));
+  const cx = { timer: { every() {} }, spawn(fn) { void fn({ sleep: () => new Promise(() => {}), spawn: cx.spawn, notify() {} }); }, notify() {} };
+  const render = async (v) => { try { v.render(cx); } catch (e) { if (e !== STOP) throw e; } await settle(); };
+  const start = async (g = {}) => { const v = new (harness.instantiateViewer(g))(); v.init({}, cx); await render(v); return v; };
+  const sym = Symbol.for("herdr.fileViewer.bus.v2");
+  const open = (g, sid, root, path) => { const prev = g[sym].bySpace[sid]; g[sym].bySpace[sid] = { root, path, on: null, seq: (prev?.seq ?? Date.now()) + 1 }; };
+
+  const g = {};
+  let v = await start(g);
+  assert.equal(v.backTarget(), null);
+  open(g, "a", "C:/repo", "one.md");
+  await render(v);
+  assert.equal(v.loadedEntry.path, "one.md");
+  assert.equal(v.backTarget(), null, "a file opened from Files has no Back");
+  v.goBack(cx);
+  await render(v);
+  assert.equal(v.loadedEntry.path, "one.md");
+
+  // Follow one -> docs/two -> three; a same-file link adds nothing.
+  v.openLink("docs/two.md", cx, "2");
+  await render(v);
+  assert.equal(v.loadedEntry.path, "docs/two.md");
+  v.openLink("two.md#two", cx, "0");
+  await render(v);
+  assert.equal(v.loadedEntry.back.length, 1);
+  v.openLink("../three.md", cx, "0");
+  await render(v);
+  assert.equal(v.loadedEntry.path, "three.md");
+  assert.deepEqual(v.loadedEntry.back.map((e) => e.path), ["one.md", "docs/two.md"]);
+
+  // Opening the current file again from Files keeps the trail, also in storage after the next save.
+  open(g, "a", "C:/repo", "three.md");
+  await render(v);
+  assert.equal(v.backTarget().path, "docs/two.md");
+  assert.equal(g[sym].bySpace.a.back.length, 2);
+
+  // Another Space has its own trail.
+  spaces[0].active = false; spaces[1].active = true;
+  open(g, "b", "C:/other", "b.md");
+  await render(v);
+  assert.equal(v.loadedEntry.path, "b.md");
+  assert.equal(v.backTarget(), null);
+  spaces[0].active = true; spaces[1].active = false;
+  await render(v);
+  assert.equal(v.backTarget().path, "docs/two.md");
+
+  // Unsaved edits: Back asks first, and the trail stays until the switch happens.
+  v.dirty = true;
+  v.goBack(cx);
+  await render(v);
+  assert.equal(v.loadedEntry.path, "three.md");
+  assert.equal(v.pendingSwitch.path, "docs/two.md");
+  v.goBack(cx);
+  await render(v);
+  assert.equal(v.pendingSwitch.path, "docs/two.md", "a second press does not skip a file");
+  assert.equal(JSON.parse(storageMap.get("bySpace")).a.back.length, 2);
+  v.dirty = false;
+  await render(v);
+  assert.equal(v.loadedEntry.path, "docs/two.md");
+
+  // Restart, then the `back` command returns to the block that held the link.
+  const g2 = {};
+  v = await start(g2);
+  assert.equal(v.backTarget().path, "one.md");
+  cmds.at(-1)("back");
+  await settle();
+  await render(v);
+  assert.equal(v.loadedEntry.path, "one.md");
+  assert.equal(v.backTarget(), null);
+  assert.equal(g2.__scrolledTo, 2);
+  assert.equal(v.loadedEntry.block, undefined);
+
+  // A new file from Files starts over, and the trail is capped.
+  for (let i = 0; i < 60; i++) { v.openLink(i % 2 ? "../one.md" : "docs/two.md", cx, "0"); await render(v); }
+  assert.equal(v.loadedEntry.back.length, 50);
+  open(g2, "a", "C:/repo", "three.md");
+  await render(v);
+  assert.equal(v.backTarget(), null);
+});
